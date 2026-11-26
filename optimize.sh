@@ -76,7 +76,9 @@ if [ -z "$BENCHMARK_FILE" ] || [ -z "$TIMEOUT_S" ] || [ -z "$GATESET" ]; then
 fi
 
 cd /root
-JAR=/root/SymbolicOptimizer-1.0-SNAPSHOT-jar-with-dependencies.jar
+# QSYMB_JAR, QSYMB_BENCH_ROOT, and QSYMB_LOG_DIR let the learned-policy project run
+# its own build on its own copy of the benchmarks with trajectory logging on.
+JAR="${QSYMB_JAR:-/root/SymbolicOptimizer-1.0-SNAPSHOT-jar-with-dependencies.jar}"
 if [ ! -f "$JAR" ]; then
   echo "FATAL: jar not found at $JAR -- run bash build_qsymb.sh first" >&2
   exit 1
@@ -100,7 +102,7 @@ if [ -z "${RULE_R[$GATESET]:-}" ]; then
   exit 1
 fi
 
-BDIR="${BENCH_DIR[$GATESET]:-qsymb_benchmarks/$GATESET}"
+BDIR="${QSYMB_BENCH_ROOT:+$QSYMB_BENCH_ROOT/}${BENCH_DIR[$GATESET]:-qsymb_benchmarks/$GATESET}"
 if [ ! -d "$BDIR" ]; then
   echo "FATAL: benchmark dir $BDIR not found" >&2
   exit 1
@@ -164,6 +166,9 @@ launch_bench() {
     -m SA -t "$TIMEOUT_S" -symb true -g "$GATESET" -ilp true
     -minsymb "$MINSYMB" -maxsymb "$MAXSYMB"
     -q -o "$out_dir")
+  if [ -n "${QSYMB_LOG_DIR:-}" ]; then
+    cmd+=(-policy uniform -log-dir "$QSYMB_LOG_DIR/${b}")
+  fi
   if [ -n "${RULE_SR[$GATESET]:-}" ]; then
     cmd+=(-sr "${RULE_SR[$GATESET]}")
   fi
