@@ -2667,9 +2667,9 @@ public class Optimizer {
         CircuitDAG bestOptimized = QASMToDAGVisitor.parse(instantiatedCircuit.toQASM());
         bestCircuitOverall = bestOptimized;
 
-        Random random = new Random(30);
-        Random symbRandom = new Random(31);
-        Random chunkRandom = new Random(32);
+        Random random = new Random(Params.SA_SEED);
+        Random symbRandom = new Random(Params.SA_SEED + 1);
+        Random chunkRandom = new Random(Params.SA_SEED + 2);
         long startTime = System.nanoTime();
         CircuitDAG optimized = bestOptimized;
         Map<MatrixConstrainedRule, Integer> symbRulesUsed = new HashMap<>();
@@ -3073,6 +3073,7 @@ public class Optimizer {
         options.addOption(approxO);
 
         options.addOption(new Option("policy", "policy", true, "symbolic rule proposer (SA mode only): uniform"));
+        options.addOption(new Option("seed", "seed", true, "base seed for the SA random streams (SA mode only, default 30)"));
         options.addOption(Option.builder().longOpt("log-dir").hasArg()
                 .desc("write trajectory logs (schemas/README.md) to this directory (SA mode only)").build());
 
@@ -3097,6 +3098,9 @@ public class Optimizer {
             return;
         }
         String logDir = cmd.getOptionValue("log-dir");
+        if (cmd.hasOption("seed")) {
+            Params.SA_SEED = Integer.parseInt(cmd.getOptionValue("seed"));
+        }
         if (!"SA".equals(cmd.getOptionValue("mode")) && (cmd.hasOption("policy") || logDir != null)) {
             System.err.println("-policy and -log-dir are only supported with -m SA");
             System.exit(1);
@@ -3253,7 +3257,7 @@ public class Optimizer {
             TrajectoryLog.Opener trajectory = logDir == null ? TrajectoryLog.Opener.DISABLED : TrajectoryLog.at(Paths.get(logDir),
                     new TrajectoryLog.Run(java.util.UUID.randomUUID().toString(), g, benchmarkFile,
                             Params.OPTIMIZATION_OBJECTIVE.name(), policyName, timeoutint, Params.TEMPERATURE,
-                            minSymb, maxSymb, java.time.Instant.now().toString()),
+                            minSymb, maxSymb, Params.SA_SEED, java.time.Instant.now().toString()),
                     TrajectoryLog.singleQRegisterSize(circuitString));
             optimizer.optimize_SA(new EggGen.ConstrainedCircuit(circuit, new EggGen.Permutation(new ArrayList<>())), rules, longrules, symbRules, symbRulesMonomials, 1, 1, minSymb, maxSymb, timeoutint, useSymb, commutative, useIlp, g,
                     proposerFactory.get(), trajectory);

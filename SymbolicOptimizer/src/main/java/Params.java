@@ -28,6 +28,7 @@ public class Params {
     public static int ENUMERATOR_SEED = 42;
     public static int SYMB_SOLVE_TIMEOUT_SEC = 600;
     public static double TEMPERATURE = 10.0;
+    public static int SA_SEED = 30;
     public static double COOLING_RATE = 0.0;
     public static double PRUNE_TEMPERATURE = 0.0;
     public static int ITERS_BEFORE_PRUNE = -1;

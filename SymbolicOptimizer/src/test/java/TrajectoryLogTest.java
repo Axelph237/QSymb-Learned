@@ -57,7 +57,7 @@ public class TrajectoryLogTest {
                 new MatrixConstrainedRule(LHS0, RHS0, new ArrayList<>(), "birewrite"),
                 new MatrixConstrainedRule(LHS1, RHS1, new ArrayList<>(), "birewrite"));
         TrajectoryLog log = TrajectoryLog.at(dir, new TrajectoryLog.Run("run-1", "ion", "bench/x.qasm", "TWO_Q",
-                "uniform", 60, 10.0, 10, 30, "2026-11-26T00:00:00Z"), qubits).open(List.of(), matrices);
+                "uniform", 60, 10.0, 10, 30, 7, "2026-11-26T00:00:00Z"), qubits).open(List.of(), matrices);
         for (String f : List.of("run.json", "rules.json", "states.jsonl", "bursts.jsonl", "attempts.jsonl")) {
             assertTrue(Files.exists(dir.resolve(f)), f + " exists right after open");
         }
@@ -83,8 +83,9 @@ public class TrajectoryLogTest {
 
         JsonObject run = readJson(dir.resolve("run.json"));
         assertEquals(Set.of("run_id", "gateset", "circuit", "objective", "policy", "timeout_s", "temperature",
-                "min_symb_size", "max_symb_size", "started_at"), run.keySet());
+                "min_symb_size", "max_symb_size", "seed", "started_at"), run.keySet());
         assertEquals("uniform", run.get("policy").getAsString());
+        assertEquals(7, run.get("seed").getAsInt());
         assertEquals(60, run.get("timeout_s").getAsInt());
         assertEquals(10.0, run.get("temperature").getAsDouble());
 

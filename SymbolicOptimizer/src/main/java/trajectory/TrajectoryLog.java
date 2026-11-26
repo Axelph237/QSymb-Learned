@@ -62,5 +62,5 @@ public interface TrajectoryLog {
     }
 
     record Run(String runId, String gateset, String circuit, String objective, String policy,
-               int timeoutS, double temperature, int minSymbSize, int maxSymbSize, String startedAt) {}
+               int timeoutS, double temperature, int minSymbSize, int maxSymbSize, int seed, String startedAt) {}
 }
