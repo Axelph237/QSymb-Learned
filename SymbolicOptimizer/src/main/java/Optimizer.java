@@ -2563,7 +2563,7 @@ public class Optimizer {
             if(useSymb && concreteruleApplied) {
 
                 if(symbolicThread == null) {
-                    symbolicThread = new SymbolicThread(c, validMatrixRules, validMonomialRules, min_symb_size, max_symb_size, rand, this);
+                    symbolicThread = new SymbolicThread(c, validMatrixRules, validMonomialRules, min_symb_size, max_symb_size, rand, this, new UniformProposer(), TrajectoryLog.AttemptLog.DISABLED);
                     symbolicThread.setDaemon(true);
                     symbolicThread.start();
                 } else {
@@ -2572,7 +2572,7 @@ public class Optimizer {
                         if(result != null) {
                             q.add(result);
                         }
-                        symbolicThread = new SymbolicThread(c, validMatrixRules, validMonomialRules, min_symb_size, max_symb_size, rand, this);
+                        symbolicThread = new SymbolicThread(c, validMatrixRules, validMonomialRules, min_symb_size, max_symb_size, rand, this, new UniformProposer(), TrajectoryLog.AttemptLog.DISABLED);
                         symbolicThread.setDaemon(true);
                         symbolicThread.start();
                     }
@@ -2586,7 +2586,7 @@ public class Optimizer {
         logger.debug("Final Circuit: {}", bestCircuit.toQASM());
     }
 
-    public void optimize_SA(EggGen.ConstrainedCircuit circuit, List<String> rules, List<String> longrules, List<MatrixConstrainedRule> symbRules, List<MononialRule> symbMonomialRules, int rule_limit, int symb_rule_limit, int min_symb_size, int max_symb_size, int timeout, boolean useSymb, List<String> commutative, boolean ilp, String gateset) {
+    public void optimize_SA(EggGen.ConstrainedCircuit circuit, List<String> rules, List<String> longrules, List<MatrixConstrainedRule> symbRules, List<MononialRule> symbMonomialRules, int rule_limit, int symb_rule_limit, int min_symb_size, int max_symb_size, int timeout, boolean useSymb, List<String> commutative, boolean ilp, String gateset, RuleProposer proposer, TrajectoryLog.Opener openTrajectory) {
         EggGen egraph = new EggGen();
         List<Rule> parsedRules = new ArrayList<>();
         for(String rule: rules) {
@@ -2650,6 +2650,7 @@ public class Optimizer {
         validMonomialRules.clear();
         List<MatrixConstrainedRule> validMatrixRules = filterValidMatrixRules(symbRules);
         logger.debug("Valid Symb rules: {}", validMatrixRules.size());
+        TrajectoryLog trajectory = openTrajectory.open(validMonomialRules, validMatrixRules);
         int sizeIncreasingRuleslimit = 700;
         int sizePreservingRuleslimit = 700;
         int sizeDecreasingRuleslimit = 700;
@@ -2808,6 +2809,7 @@ public class Optimizer {
             } else if (useSymb && symbolicThread != null) {
                 logger.debug("Symbolic thread still running; e-saturating popped circuit");
             }
+            long burstStart = System.nanoTime();
             EggGen.Circuit parsedFull = QASMAstBuilder.parse(egraphInput.toQASM());
             int totalGatesForEgraph = parsedFull.gates.size();
             CircuitDAG candidateDAG;
@@ -2896,12 +2898,14 @@ public class Optimizer {
             logger.info("[STAGE egglog k={}] 2q {} -> {}  total {} -> {}", k,
                     egraphInput.cost(CircuitDAG.OptObj.TWO_Q), candidateDAG.cost(CircuitDAG.OptObj.TWO_Q),
                     egraphInput.cost(CircuitDAG.OptObj.TOTAL), candidateDAG.cost(CircuitDAG.OptObj.TOTAL));
+            trajectory.burst(k, egraphInput, candidateDAG, !stageEgraphOk, (System.nanoTime() - burstStart) / 1_000_000);
             q.add(candidateDAG);
             glob_candidate = candidateDAG;
 
             if(useSymb && symbolicThread == null) {
                 logger.debug("Spawning symbolic thread on eqsat result");
-                symbolicThread = new SymbolicThread(glob_candidate, validMatrixRules, validMonomialRules, min_symb_size, max_symb_size, symbRandom, this);
+                symbolicThread = new SymbolicThread(glob_candidate, validMatrixRules, validMonomialRules, min_symb_size, max_symb_size, symbRandom, this,
+                        proposer, trajectory.state(k, glob_candidate));
                 symbolicThread.setDaemon(true);
                 symbolicThread.start();
             }
@@ -3068,6 +3072,10 @@ public class Optimizer {
         approxO.setRequired(false);
         options.addOption(approxO);
 
+        options.addOption(new Option("policy", "policy", true, "symbolic rule proposer (SA mode only): uniform"));
+        options.addOption(Option.builder().longOpt("log-dir").hasArg()
+                .desc("write trajectory logs (schemas/README.md) to this directory (SA mode only)").build());
+
         CommandLineParser parser = new DefaultParser();
         HelpFormatter formatter = new HelpFormatter();
         CommandLine cmd;
@@ -3077,6 +3085,20 @@ public class Optimizer {
         } catch (ParseException e) {
             logger.error("{}", e.getMessage());
             formatter.printHelp("Optimizer", options);
+            System.exit(1);
+            return;
+        }
+
+        String policyName = cmd.getOptionValue("policy", "uniform");
+        java.util.function.Supplier<RuleProposer> proposerFactory = RuleProposer.BY_NAME.get(policyName);
+        if (proposerFactory == null) {
+            System.err.println("Unknown -policy '" + policyName + "'. Supported: " + RuleProposer.BY_NAME.keySet());
+            System.exit(1);
+            return;
+        }
+        String logDir = cmd.getOptionValue("log-dir");
+        if (!"SA".equals(cmd.getOptionValue("mode")) && (cmd.hasOption("policy") || logDir != null)) {
+            System.err.println("-policy and -log-dir are only supported with -m SA");
             System.exit(1);
             return;
         }
@@ -3228,7 +3250,13 @@ public class Optimizer {
         if(modeStr.equals("SA")) {
             int minSymb = cmd.getOptionValue("minSymbSize") != null ? Integer.valueOf(cmd.getOptionValue("minSymbSize")) : 10;
             int maxSymb = cmd.getOptionValue("maxSymbSize") != null ? Integer.valueOf(cmd.getOptionValue("maxSymbSize")) : 30;
-            optimizer.optimize_SA(new EggGen.ConstrainedCircuit(circuit, new EggGen.Permutation(new ArrayList<>())), rules, longrules, symbRules, symbRulesMonomials, 1, 1, minSymb, maxSymb, timeoutint, useSymb, commutative, useIlp, g);
+            TrajectoryLog.Opener trajectory = logDir == null ? TrajectoryLog.Opener.DISABLED : TrajectoryLog.at(Paths.get(logDir),
+                    new TrajectoryLog.Run(java.util.UUID.randomUUID().toString(), g, benchmarkFile,
+                            Params.OPTIMIZATION_OBJECTIVE.name(), policyName, timeoutint, Params.TEMPERATURE,
+                            minSymb, maxSymb, java.time.Instant.now().toString()),
+                    TrajectoryLog.singleQRegisterSize(circuitString));
+            optimizer.optimize_SA(new EggGen.ConstrainedCircuit(circuit, new EggGen.Permutation(new ArrayList<>())), rules, longrules, symbRules, symbRulesMonomials, 1, 1, minSymb, maxSymb, timeoutint, useSymb, commutative, useIlp, g,
+                    proposerFactory.get(), trajectory);
         } else if(modeStr.equals("BEAMN")) {
             int minSymb = cmd.getOptionValue("minSymbSize") != null ? Integer.valueOf(cmd.getOptionValue("minSymbSize")) : 10;
             int maxSymb = cmd.getOptionValue("maxSymbSize") != null ? Integer.valueOf(cmd.getOptionValue("maxSymbSize")) : 20;

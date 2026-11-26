@@ -3,6 +3,7 @@ import java.util.List;
 import java.util.ArrayList;
 import java.util.Random;
 import java.util.Map;
+import java.util.PrimitiveIterator;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Set;
@@ -22,8 +23,10 @@ public class SymbolicThread extends Thread {
 
     private final Random rand;
     private final Optimizer optimizer;
+    private final RuleProposer proposer;
+    private final TrajectoryLog.AttemptLog attemptLog;
     private CircuitDAG result;
-    public SymbolicThread(CircuitDAG circuit, List<MatrixConstrainedRule> symbRules, List<MononialRule> symbRulesMonomials, int minSymb, int maxSymb, Random rand, Optimizer optimizer) {
+    public SymbolicThread(CircuitDAG circuit, List<MatrixConstrainedRule> symbRules, List<MononialRule> symbRulesMonomials, int minSymb, int maxSymb, Random rand, Optimizer optimizer, RuleProposer proposer, TrajectoryLog.AttemptLog attemptLog) {
         this.circuit = circuit;
         this.symbRules = symbRules;
         this.symbRulesMonomials = symbRulesMonomials;
@@ -31,6 +34,8 @@ public class SymbolicThread extends Thread {
         this.maxSymb = maxSymb;
         this.rand = rand;
         this.optimizer = optimizer;
+        this.proposer = proposer;
+        this.attemptLog = attemptLog;
         this.result = null;
     }
 
@@ -50,43 +55,62 @@ public class SymbolicThread extends Thread {
         int budget = (SYMB_TRIES_OVERRIDE > 0)
                 ? Math.min(SYMB_TRIES_OVERRIDE, total)
                 : Math.max(1, Math.min(total, (int) Math.round(SYMB_COVERAGE * total)));
+        tryDistinct(proposer.start(circuit, total, rand), budget, (attempt, idx) -> tryRule(attempt, idx, circuitGates));
+    }
+
+    interface Attempt {
+        boolean matched(int attempt, int idx);
+    }
+
+    // Repeats are skipped without spending budget; stops at the first match.
+    static void tryDistinct(PrimitiveIterator.OfInt proposals, int budget, Attempt attempt) {
         java.util.HashSet<Integer> tried = new java.util.HashSet<>();
-
         while (tried.size() < budget) {
-            int idx = rand.nextInt(total);
+            int idx = proposals.nextInt();
             if (!tried.add(idx)) continue;
-
-            Optimizer.SYMB_ATTEMPTS.incrementAndGet();
-            CircuitDAG optimizedDAG;
-            String appliedRuleDesc;
-            if (idx < symbRulesMonomials.size()) {
-                MononialRule rule = symbRulesMonomials.get(idx);
-                appliedRuleDesc = "mono idx=" + idx + " " + rule.getLhs() + " -> " + rule.getRhs();
-                optimizedDAG = optimizer.symbolicMatchBeforeAfterMono(
-                        circuit, rule.getRhs(), rule.getLhs(), minSymb, maxSymb, rule.getConstraints(), null);
-            } else {
-                MatrixConstrainedRule rule = symbRules.get(idx - symbRulesMonomials.size());
-                if (!circuitGates.containsAll(ruleLhsGateNames(rule.getLHS()))) {
-                    Optimizer.SYMB_SKIP_GATES.incrementAndGet();
-                    continue;
-                }
-                appliedRuleDesc = "matrix idx=" + (idx - symbRulesMonomials.size())
-                        + " " + rule.getLHS() + " -> " + rule.getRHS();
-                optimizedDAG = optimizer.symbolicMatchBeforeAfter(
-                        circuit, rule.getLHS(), rule.getRHS(), minSymb, maxSymb, rule.getConstraint(), null);
-            }
-
-            if (optimizedDAG != null) {
-                String d = appliedRuleDesc.length() > 160 ? appliedRuleDesc.substring(0, 160) + "..." : appliedRuleDesc;
-                logger.info("[SYMBRULE applied] {}", d);
-                System.out.println("[SYMBRULE applied] " + d);
-                Optimizer.SYMB_APPLIED.incrementAndGet();
-                applySAaccept(optimizedDAG);
-                return;
-            } else {
-                Optimizer.SYMB_NO_MATCH.incrementAndGet();
-            }
+            if (attempt.matched(tried.size() - 1, idx)) return;
         }
+    }
+
+    private boolean tryRule(int attempt, int idx, Set<String> circuitGates) {
+        long t0 = System.nanoTime();
+        Optimizer.SYMB_ATTEMPTS.incrementAndGet();
+        CircuitDAG optimizedDAG;
+        String appliedRuleDesc;
+        if (idx < symbRulesMonomials.size()) {
+            MononialRule rule = symbRulesMonomials.get(idx);
+            appliedRuleDesc = "mono idx=" + idx + " " + rule.getLhs() + " -> " + rule.getRhs();
+            optimizedDAG = optimizer.symbolicMatchBeforeAfterMono(
+                    circuit, rule.getRhs(), rule.getLhs(), minSymb, maxSymb, rule.getConstraints(), null);
+        } else {
+            MatrixConstrainedRule rule = symbRules.get(idx - symbRulesMonomials.size());
+            if (!circuitGates.containsAll(ruleLhsGateNames(rule.getLHS()))) {
+                Optimizer.SYMB_SKIP_GATES.incrementAndGet();
+                attemptLog.attempt(attempt, idx, AttemptOutcome.SKIPPED_GATES, null, elapsedMs(t0));
+                return false;
+            }
+            appliedRuleDesc = "matrix idx=" + (idx - symbRulesMonomials.size())
+                    + " " + rule.getLHS() + " -> " + rule.getRHS();
+            optimizedDAG = optimizer.symbolicMatchBeforeAfter(
+                    circuit, rule.getLHS(), rule.getRHS(), minSymb, maxSymb, rule.getConstraint(), null);
+        }
+
+        if (optimizedDAG != null) {
+            String d = appliedRuleDesc.length() > 160 ? appliedRuleDesc.substring(0, 160) + "..." : appliedRuleDesc;
+            logger.info("[SYMBRULE applied] {}", d);
+            System.out.println("[SYMBRULE applied] " + d);
+            Optimizer.SYMB_APPLIED.incrementAndGet();
+            AttemptOutcome outcome = applySAaccept(optimizedDAG);
+            attemptLog.attempt(attempt, idx, outcome, optimizedDAG, elapsedMs(t0));
+            return true;
+        }
+        Optimizer.SYMB_NO_MATCH.incrementAndGet();
+        attemptLog.attempt(attempt, idx, AttemptOutcome.NO_MATCH, null, elapsedMs(t0));
+        return false;
+    }
+
+    private static long elapsedMs(long t0) {
+        return (System.nanoTime() - t0) / 1_000_000;
     }
 
     private static final Pattern RULE_GATE = Pattern.compile("\\(([A-Z][A-Za-z0-9]*)\\b");
@@ -112,7 +136,7 @@ public class SymbolicThread extends Thread {
         return names;
     }
 
-    private void applySAaccept(CircuitDAG optimizedDAG) {
+    private AttemptOutcome applySAaccept(CircuitDAG optimizedDAG) {
         List<String> rulesApplied = new ArrayList<>(circuit.getRulesApplied());
         optimizedDAG.setRulesApplied(rulesApplied);
         if (optimizedDAG.cost(Params.OPTIMIZATION_OBJECTIVE) <= circuit.cost(Params.OPTIMIZATION_OBJECTIVE)) {
@@ -123,5 +147,6 @@ public class SymbolicThread extends Thread {
                        / circuit.cost(Params.OPTIMIZATION_OBJECTIVE))));
             result = (rand.nextDouble() <= acceptP) ? optimizedDAG : circuit;
         }
+        return result == optimizedDAG ? AttemptOutcome.ACCEPTED : AttemptOutcome.REJECTED;
     }
 }
