@@ -26,6 +26,7 @@ public class SymbolicThread extends Thread {
     private final RuleProposer proposer;
     private final TrajectoryLog.AttemptLog attemptLog;
     private CircuitDAG result;
+    private int acceptedRule = -1;
     public SymbolicThread(CircuitDAG circuit, List<MatrixConstrainedRule> symbRules, List<MononialRule> symbRulesMonomials, int minSymb, int maxSymb, Random rand, Optimizer optimizer, RuleProposer proposer, TrajectoryLog.AttemptLog attemptLog) {
         this.circuit = circuit;
         this.symbRules = symbRules;
@@ -41,6 +42,11 @@ public class SymbolicThread extends Thread {
 
     public CircuitDAG getResult() {
         return result;
+    }
+
+    // The rule id whose rewrite getResult() holds, or -1 when the thread kept its input circuit.
+    public int acceptedRule() {
+        return acceptedRule;
     }
 
     private static final double SYMB_COVERAGE = Double.parseDouble(System.getProperty("symb.coverage", "0.20"));
@@ -75,38 +81,53 @@ public class SymbolicThread extends Thread {
     private boolean tryRule(int attempt, int idx, Set<String> circuitGates) {
         long t0 = System.nanoTime();
         Optimizer.SYMB_ATTEMPTS.incrementAndGet();
-        CircuitDAG optimizedDAG;
-        String appliedRuleDesc;
-        if (idx < symbRulesMonomials.size()) {
-            MononialRule rule = symbRulesMonomials.get(idx);
-            appliedRuleDesc = "mono idx=" + idx + " " + rule.getLhs() + " -> " + rule.getRhs();
-            optimizedDAG = optimizer.symbolicMatchBeforeAfterMono(
-                    circuit, rule.getRhs(), rule.getLhs(), minSymb, maxSymb, rule.getConstraints(), null);
-        } else {
-            MatrixConstrainedRule rule = symbRules.get(idx - symbRulesMonomials.size());
-            if (!circuitGates.containsAll(ruleLhsGateNames(rule.getLHS()))) {
-                Optimizer.SYMB_SKIP_GATES.incrementAndGet();
-                attemptLog.attempt(attempt, idx, AttemptOutcome.SKIPPED_GATES, null, elapsedMs(t0));
-                return false;
-            }
-            appliedRuleDesc = "matrix idx=" + (idx - symbRulesMonomials.size())
-                    + " " + rule.getLHS() + " -> " + rule.getRHS();
-            optimizedDAG = optimizer.symbolicMatchBeforeAfter(
-                    circuit, rule.getLHS(), rule.getRHS(), minSymb, maxSymb, rule.getConstraint(), null);
+        if (lacksGates(symbRulesMonomials, symbRules, idx, circuitGates)) {
+            Optimizer.SYMB_SKIP_GATES.incrementAndGet();
+            attemptLog.attempt(attempt, idx, AttemptOutcome.SKIPPED_GATES, null, elapsedMs(t0));
+            return false;
         }
-
+        CircuitDAG optimizedDAG = rewrite(optimizer, circuit, symbRulesMonomials, symbRules, idx, minSymb, maxSymb);
         if (optimizedDAG != null) {
-            String d = appliedRuleDesc.length() > 160 ? appliedRuleDesc.substring(0, 160) + "..." : appliedRuleDesc;
-            logger.info("[SYMBRULE applied] {}", d);
-            System.out.println("[SYMBRULE applied] " + d);
             Optimizer.SYMB_APPLIED.incrementAndGet();
             AttemptOutcome outcome = applySAaccept(optimizedDAG);
+            if (outcome == AttemptOutcome.ACCEPTED) acceptedRule = idx;
             attemptLog.attempt(attempt, idx, outcome, optimizedDAG, elapsedMs(t0));
             return true;
         }
         Optimizer.SYMB_NO_MATCH.incrementAndGet();
         attemptLog.attempt(attempt, idx, AttemptOutcome.NO_MATCH, null, elapsedMs(t0));
         return false;
+    }
+
+    // Rule ids index monomials followed by matrices. Only matrix rules are prefiltered by gate names.
+    static boolean lacksGates(List<MononialRule> monomials, List<MatrixConstrainedRule> matrices, int idx, Set<String> circuitGates) {
+        return idx >= monomials.size()
+                && !circuitGates.containsAll(ruleLhsGateNames(matrices.get(idx - monomials.size()).getLHS()));
+    }
+
+    // The circuit with rule idx applied at its first verified match, or null when the rule does not match.
+    static CircuitDAG rewrite(Optimizer optimizer, CircuitDAG circuit, List<MononialRule> monomials,
+                              List<MatrixConstrainedRule> matrices, int idx, int minSymb, int maxSymb) {
+        String appliedRuleDesc;
+        CircuitDAG optimizedDAG;
+        if (idx < monomials.size()) {
+            MononialRule rule = monomials.get(idx);
+            appliedRuleDesc = "mono idx=" + idx + " " + rule.getLhs() + " -> " + rule.getRhs();
+            optimizedDAG = optimizer.symbolicMatchBeforeAfterMono(
+                    circuit, rule.getRhs(), rule.getLhs(), minSymb, maxSymb, rule.getConstraints(), null);
+        } else {
+            MatrixConstrainedRule rule = matrices.get(idx - monomials.size());
+            appliedRuleDesc = "matrix idx=" + (idx - monomials.size())
+                    + " " + rule.getLHS() + " -> " + rule.getRHS();
+            optimizedDAG = optimizer.symbolicMatchBeforeAfter(
+                    circuit, rule.getLHS(), rule.getRHS(), minSymb, maxSymb, rule.getConstraint(), null);
+        }
+        if (optimizedDAG != null) {
+            String d = appliedRuleDesc.length() > 160 ? appliedRuleDesc.substring(0, 160) + "..." : appliedRuleDesc;
+            logger.info("[SYMBRULE applied] {}", d);
+            System.out.println("[SYMBRULE applied] " + d);
+        }
+        return optimizedDAG;
     }
 
     private static long elapsedMs(long t0) {
@@ -128,7 +149,7 @@ public class SymbolicThread extends Thread {
         return names;
     }
 
-    private static Set<String> circuitGateNames(CircuitDAG c) {
+    static Set<String> circuitGateNames(CircuitDAG c) {
         Set<String> names = new HashSet<>();
         for (Node n : c.nodes()) {
             if (n.isGate()) names.add(n.getId().toLowerCase());

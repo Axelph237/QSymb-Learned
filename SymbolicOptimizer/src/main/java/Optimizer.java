@@ -2587,60 +2587,9 @@ public class Optimizer {
     }
 
     public void optimize_SA(EggGen.ConstrainedCircuit circuit, List<String> rules, List<String> longrules, List<MatrixConstrainedRule> symbRules, List<MononialRule> symbMonomialRules, int rule_limit, int symb_rule_limit, int min_symb_size, int max_symb_size, int timeout, boolean useSymb, List<String> commutative, boolean ilp, String gateset, RuleProposer proposer, TrajectoryLog.Opener openTrajectory) {
-        EggGen egraph = new EggGen();
-        List<Rule> parsedRules = new ArrayList<>();
-        for(String rule: rules) {
-            logger.debug("Parsing rule: {}", rule);
-            Rule parsedRule = QASMAstBuilder.parseRule(rule);
-            logger.debug("Parsed rule: {}", parsedRule.toString());
-            parsedRules.add(parsedRule);
-        }
-        for(String rule: commutative) {
-            String merged = rule.replace(":ruleset wire", ":ruleset opt1");
-            egraph.addRewrite(merged);
-        }
-        List<Rule> sizeDecreasingRules = new ArrayList<>();
-        List<Rule> sizePreservingRules = new ArrayList<>();
-        List<Rule> sizeIncreasingRules = new ArrayList<>();
+        EggGen egraph = newBurstEgraph(commutative);
+        List<String> concreteRewrites = concreteRewrites(rules, gateset);
         int k = Integer.getInteger("longrule.k", 1);
-        int droppedIncreasing = 0;
-        int keptIncreasingPattern = 0;
-        for(Rule rule: parsedRules) {
-            int lhssize = rule.lhs.gates.size();
-            int rhssize = rule.rhs.gates.size();
-
-            RuleReverser.Direction decision = RuleReverser.decide(rule, gateset);
-
-            if (lhssize == rhssize) {
-                sizePreservingRules.add(rule);
-                continue;
-            }
-            if (decision == RuleReverser.Direction.DROP) {
-                droppedIncreasing++;
-                continue;
-            }
-
-            boolean forwardIsDec = lhssize > rhssize;
-            if (decision == RuleReverser.Direction.FORWARD_ONLY
-                    || decision == RuleReverser.Direction.BOTH) {
-                if (forwardIsDec) sizeDecreasingRules.add(rule);
-                else { sizeIncreasingRules.add(rule); keptIncreasingPattern++; }
-            }
-
-            if (decision == RuleReverser.Direction.REVERSE_ONLY
-                    || decision == RuleReverser.Direction.BOTH) {
-                if (RuleReverser.reverseIsFireable(rule)) {
-                    Rule reversed = new Rule(rule.rhs, rule.lhs, rule.conditions);
-                    if (forwardIsDec) sizeIncreasingRules.add(reversed);
-                    else sizeDecreasingRules.add(reversed);
-                }
-            }
-        }
-        logger.debug("Rule selection (gateset={}): kept_increasing_pattern={} dropped_non_pattern_increasing={}",
-                gateset, keptIncreasingPattern, droppedIncreasing);
-        logger.debug("Size increasing rules: {}", sizeIncreasingRules.size());
-        logger.debug("Size preserving rules: {}", sizePreservingRules.size());
-        logger.debug("Size decreasing rules: {}", sizeDecreasingRules.size());
         logger.debug("Filtering Valid Long Rules.txt (reverse={})", LONGRULE_REVERSE);
         List<String> validLongRules = LONGRULE_REVERSE
                 ? filterValidLongRules(longrules, gateset)
@@ -2651,9 +2600,6 @@ public class Optimizer {
         List<MatrixConstrainedRule> validMatrixRules = filterValidMatrixRules(symbRules);
         logger.debug("Valid Symb rules: {}", validMatrixRules.size());
         TrajectoryLog trajectory = openTrajectory.open(validMonomialRules, validMatrixRules);
-        int sizeIncreasingRuleslimit = 700;
-        int sizePreservingRuleslimit = 700;
-        int sizeDecreasingRuleslimit = 700;
 
         logger.info("Starting SA optimization, timeout: {}s", timeout);
         logger.debug("Use ILP compaction: {}", ilp + (ilp ? " (init + every " + Params.ILP_PERIOD + " iters)" : ""));
@@ -2688,10 +2634,10 @@ public class Optimizer {
         }
         q.add(optimized);
         SymbolicThread symbolicThread = null;
+        int symbolicThreadStep = -1;
         final int EGRAPH_DEPTH_CEILING = Integer.getInteger("egraph.depth.ceiling", 13);
         int egraphDepth = 1;
         boolean egraphDepthFrozen = false;
-        egraph.markSetupEnd();
         while(!q.isEmpty()) {
             logger.debug("Current Depth: {}", k);
             egraph.push();
@@ -2760,45 +2706,20 @@ public class Optimizer {
                 q = newQ;
             }
 
-            List<Integer> addedRules = new ArrayList<>();
-            for(int i = 0; i < Math.min(sizePreservingRules.size(), sizePreservingRuleslimit); i++) {
-                Rule r = sizePreservingRules.get(i);
-                if(!addedRules.contains(i)) {
-                    addedRules.add(i);
-                    List<Rule.Equality> equalities = r.getEqualities();
-                    String egg_rule = String.format("(%s %s %s %s :ruleset %s)", "birewrite", EggGen.circuitToGeneralizedOnlyRemoveQ(r.lhs, "c"), EggGen.circuitToGeneralizedOnlyRemoveQ(r.rhs, "c"), ":when (" + equalities.stream().map(e -> String.format("(%s %s %s)",  e.isEqual ? "=" : "!=", e.qubit1, e.qubit2)).collect(Collectors.joining(" ")) + ")", "opt1");
-                    egraph.addRewrite(egg_rule);
-                }
-            }
-
-            addedRules = new ArrayList<>();
-            for(int i = 0; i < Math.min(sizeIncreasingRules.size(), sizeIncreasingRuleslimit); i++) {
-                Rule r = sizeIncreasingRules.get(i);
-                if(!addedRules.contains(i)) {
-                    addedRules.add(i);
-                    List<Rule.Equality> equalities = r.getEqualities();
-                    String egg_rule = String.format("(%s %s %s %s :ruleset %s)", "rewrite", EggGen.circuitToGeneralizedOnlyRemoveQ(r.lhs, "c"), EggGen.circuitToGeneralizedOnlyRemoveQ(r.rhs, "c"), ":when (" + equalities.stream().map(e -> String.format("(%s %s %s)",  e.isEqual ? "=" : "!=", e.qubit1, e.qubit2)).collect(Collectors.joining(" ")) + ")", "opt1");
-                    egraph.addRewrite(egg_rule);
-                }
-            }
-
-            addedRules = new ArrayList<>();
-            for(int i = 0; i < Math.min(sizeDecreasingRules.size(), sizeDecreasingRuleslimit); i++) {
-                Rule r = sizeDecreasingRules.get(i);
-                if(!addedRules.contains(i)) {
-                    addedRules.add(i);
-                    List<Rule.Equality> equalities = r.getEqualities();
-                    String egg_rule = String.format("(%s %s %s %s :ruleset %s)", "rewrite", EggGen.circuitToGeneralizedOnlyRemoveQ(r.lhs, "c"), EggGen.circuitToGeneralizedOnlyRemoveQ(r.rhs, "c"), ":when (" + equalities.stream().map(e -> String.format("(%s %s %s)",  e.isEqual ? "=" : "!=", e.qubit1, e.qubit2)).collect(Collectors.joining(" ")) + ")", "opt1");
-                    egraph.addRewrite(egg_rule);
-                }
+            for (String rewrite : concreteRewrites) {
+                egraph.addRewrite(rewrite);
             }
 
             logger.info("[STAGE longrule k={}] 2q {} -> {}  total {} -> {}", k,
                     c.cost(CircuitDAG.OptObj.TWO_Q), glob_candidate.cost(CircuitDAG.OptObj.TWO_Q),
                     c.cost(CircuitDAG.OptObj.TOTAL), glob_candidate.cost(CircuitDAG.OptObj.TOTAL));
             CircuitDAG egraphInput = glob_candidate;
+            TrajectoryLog.SymbSource symbSource = null;
             if (useSymb && symbolicThread != null && !symbolicThread.isAlive()) {
                 CircuitDAG symbResult = symbolicThread.getResult();
+                if (symbolicThread.acceptedRule() >= 0) {
+                    symbSource = new TrajectoryLog.SymbSource(symbolicThreadStep, symbolicThread.acceptedRule());
+                }
                 symbolicThread = null;
                 if (symbResult != null) {
                     logger.info("SYMB applied (pre-eqsat): 2q {} total {}",
@@ -2810,73 +2731,9 @@ public class Optimizer {
                 logger.debug("Symbolic thread still running; e-saturating popped circuit");
             }
             long burstStart = System.nanoTime();
-            EggGen.Circuit parsedFull = QASMAstBuilder.parse(egraphInput.toQASM());
-            int totalGatesForEgraph = parsedFull.gates.size();
-            CircuitDAG candidateDAG;
-            boolean stageEgraphOk = true;
-            egraph.resetTimeoutFlag();
-            if (totalGatesForEgraph > Params.EGRAPH_CHUNK_THRESHOLD) {
-                int window = Math.min(Params.EGRAPH_CHUNK_SIZE, totalGatesForEgraph);
-                int maxStart = totalGatesForEgraph - window;
-                int start = (maxStart > 0) ? chunkRandom.nextInt(maxStart + 1) : 0;
-                int end = start + window;
-                logger.debug("Chunked egraph: {} gates -> window [{}, {}) of size {}",
-                        totalGatesForEgraph, start, end, window);
-                EggGen.Circuit chunk = new EggGen.Circuit(new ArrayList<>(parsedFull.gates.subList(start, end)));
-                List<EggGen.Gate> optimizedGates = new ArrayList<>(parsedFull.gates.subList(0, start));
-                egraph.push();
-                try {
-                    egraph.push();
-                    String chunkName = egraph.addCircuit(chunk);
-                    egraph.runN("const", 1);
-                    egraph.runN("merge", 1);
-                    EggGen.Circuit temp = egraph.extractCircuit(chunkName);
-                    egraph.pop();
-                    logger.debug("Rotation Merged");
-                    chunkName = egraph.addCircuit(temp);
-                    egraph.runN("opt1", egraphDepth);
-                    EggGen.Circuit optChunk = egraph.extractCircuit(chunkName);
-                    if (optChunk != null && optChunk.gates != null) {
-                        optimizedGates.addAll(optChunk.gates);
-                    } else {
-                        optimizedGates.addAll(chunk.gates);
-                    }
-                } catch (Exception ex) {
-                    logger.warn("Chunk window [{}, {}) egraph failed: {} - keeping original window", start, end, ex.getClass().getSimpleName());
-                    optimizedGates.addAll(chunk.gates);
-                } finally {
-                    egraph.pop();
-                }
-                optimizedGates.addAll(parsedFull.gates.subList(end, totalGatesForEgraph));
-                EggGen.Circuit combined = new EggGen.Circuit(optimizedGates);
-                candidateDAG = QASMToDAGVisitor.parse(combined.toQASM());
-                logger.debug("Chunked ESAT Candidate Cost: " + candidateDAG.cost(Params.OPTIMIZATION_OBJECTIVE));
-            } else {
-                candidateDAG = egraphInput;
-                try {
-                    egraph.push();
-                    String name = egraph.addCircuit(parsedFull);
-                    egraph.runN("const", 1);
-                    egraph.runN("merge", 1);
-                    EggGen.Circuit temp = egraph.extractCircuit(name);
-                    egraph.pop();
-
-                    name = egraph.addCircuit(temp);
-                    logger.debug("Rotation Merged");
-                    egraph.runN("opt1", egraphDepth);
-                    EggGen.Circuit candidate = egraph.extractCircuit(name);
-                    candidateDAG = QASMToDAGVisitor.parse(candidate.toQASM());
-                    logger.debug("ESAT Candidate Cost: " + candidateDAG.cost(Params.OPTIMIZATION_OBJECTIVE));
-                } catch (Exception ex) {
-                    logger.warn("Non-chunked egraph failed: {} - keeping input circuit",
-                            ex.getClass().getSimpleName());
-                    candidateDAG = egraphInput;
-                }
-            }
-            if (egraph.timedOut()) {
-                stageEgraphOk = false;
-                candidateDAG = egraphInput;
-            }
+            BurstResult burstResult = burst(egraph, egraphInput, egraphDepth, chunkRandom);
+            CircuitDAG candidateDAG = burstResult.out();
+            boolean stageEgraphOk = !burstResult.timedOut();
             if (!stageEgraphOk) {
                 if (egraphDepth > 1) {
                     int prev = egraphDepth;
@@ -2898,7 +2755,7 @@ public class Optimizer {
             logger.info("[STAGE egglog k={}] 2q {} -> {}  total {} -> {}", k,
                     egraphInput.cost(CircuitDAG.OptObj.TWO_Q), candidateDAG.cost(CircuitDAG.OptObj.TWO_Q),
                     egraphInput.cost(CircuitDAG.OptObj.TOTAL), candidateDAG.cost(CircuitDAG.OptObj.TOTAL));
-            trajectory.burst(k, egraphInput, candidateDAG, !stageEgraphOk, (System.nanoTime() - burstStart) / 1_000_000);
+            trajectory.burst(k, egraphInput, candidateDAG, !stageEgraphOk, (System.nanoTime() - burstStart) / 1_000_000, symbSource);
             q.add(candidateDAG);
             glob_candidate = candidateDAG;
 
@@ -2908,6 +2765,7 @@ public class Optimizer {
                         proposer, trajectory.state(k, glob_candidate));
                 symbolicThread.setDaemon(true);
                 symbolicThread.start();
+                symbolicThreadStep = k;
             }
 
             if (!egraph.timedOut()) {
@@ -2927,6 +2785,179 @@ public class Optimizer {
         logger.debug("Final Circuit: {}", bestOptimized.toQASM());
         logger.debug("Symb Rule Obj Reductions Total: {}", symbRuleReductionsTotal);
         logger.debug("Egraph Rule Obj Reductions Total: {}", egraphRuleReductionsTotal);
+    }
+
+    // The commutative rules are added before markSetupEnd, so they survive the per-burst clearRules.
+    static EggGen newBurstEgraph(List<String> commutative) {
+        EggGen egraph = new EggGen();
+        for(String rule: commutative) {
+            String merged = rule.replace(":ruleset wire", ":ruleset opt1");
+            egraph.addRewrite(merged);
+        }
+        egraph.markSetupEnd();
+        return egraph;
+    }
+
+    // The egglog rewrite commands each SA burst installs, in installation order.
+    static List<String> concreteRewrites(List<String> rules, String gateset) {
+        List<Rule> parsedRules = new ArrayList<>();
+        for(String rule: rules) {
+            logger.debug("Parsing rule: {}", rule);
+            Rule parsedRule = QASMAstBuilder.parseRule(rule);
+            logger.debug("Parsed rule: {}", parsedRule.toString());
+            parsedRules.add(parsedRule);
+        }
+        List<Rule> sizeDecreasingRules = new ArrayList<>();
+        List<Rule> sizePreservingRules = new ArrayList<>();
+        List<Rule> sizeIncreasingRules = new ArrayList<>();
+        int droppedIncreasing = 0;
+        int keptIncreasingPattern = 0;
+        for(Rule rule: parsedRules) {
+            int lhssize = rule.lhs.gates.size();
+            int rhssize = rule.rhs.gates.size();
+
+            RuleReverser.Direction decision = RuleReverser.decide(rule, gateset);
+
+            if (lhssize == rhssize) {
+                sizePreservingRules.add(rule);
+                continue;
+            }
+            if (decision == RuleReverser.Direction.DROP) {
+                droppedIncreasing++;
+                continue;
+            }
+
+            boolean forwardIsDec = lhssize > rhssize;
+            if (decision == RuleReverser.Direction.FORWARD_ONLY
+                    || decision == RuleReverser.Direction.BOTH) {
+                if (forwardIsDec) sizeDecreasingRules.add(rule);
+                else { sizeIncreasingRules.add(rule); keptIncreasingPattern++; }
+            }
+
+            if (decision == RuleReverser.Direction.REVERSE_ONLY
+                    || decision == RuleReverser.Direction.BOTH) {
+                if (RuleReverser.reverseIsFireable(rule)) {
+                    Rule reversed = new Rule(rule.rhs, rule.lhs, rule.conditions);
+                    if (forwardIsDec) sizeIncreasingRules.add(reversed);
+                    else sizeDecreasingRules.add(reversed);
+                }
+            }
+        }
+        logger.debug("Rule selection (gateset={}): kept_increasing_pattern={} dropped_non_pattern_increasing={}",
+                gateset, keptIncreasingPattern, droppedIncreasing);
+        logger.debug("Size increasing rules: {}", sizeIncreasingRules.size());
+        logger.debug("Size preserving rules: {}", sizePreservingRules.size());
+        logger.debug("Size decreasing rules: {}", sizeDecreasingRules.size());
+        int sizeIncreasingRuleslimit = 700;
+        int sizePreservingRuleslimit = 700;
+        int sizeDecreasingRuleslimit = 700;
+        List<String> rewrites = new ArrayList<>();
+        List<Integer> addedRules = new ArrayList<>();
+        for(int i = 0; i < Math.min(sizePreservingRules.size(), sizePreservingRuleslimit); i++) {
+            Rule r = sizePreservingRules.get(i);
+            if(!addedRules.contains(i)) {
+                addedRules.add(i);
+                List<Rule.Equality> equalities = r.getEqualities();
+                String egg_rule = String.format("(%s %s %s %s :ruleset %s)", "birewrite", EggGen.circuitToGeneralizedOnlyRemoveQ(r.lhs, "c"), EggGen.circuitToGeneralizedOnlyRemoveQ(r.rhs, "c"), ":when (" + equalities.stream().map(e -> String.format("(%s %s %s)",  e.isEqual ? "=" : "!=", e.qubit1, e.qubit2)).collect(Collectors.joining(" ")) + ")", "opt1");
+                rewrites.add(egg_rule);
+            }
+        }
+
+        addedRules = new ArrayList<>();
+        for(int i = 0; i < Math.min(sizeIncreasingRules.size(), sizeIncreasingRuleslimit); i++) {
+            Rule r = sizeIncreasingRules.get(i);
+            if(!addedRules.contains(i)) {
+                addedRules.add(i);
+                List<Rule.Equality> equalities = r.getEqualities();
+                String egg_rule = String.format("(%s %s %s %s :ruleset %s)", "rewrite", EggGen.circuitToGeneralizedOnlyRemoveQ(r.lhs, "c"), EggGen.circuitToGeneralizedOnlyRemoveQ(r.rhs, "c"), ":when (" + equalities.stream().map(e -> String.format("(%s %s %s)",  e.isEqual ? "=" : "!=", e.qubit1, e.qubit2)).collect(Collectors.joining(" ")) + ")", "opt1");
+                rewrites.add(egg_rule);
+            }
+        }
+
+        addedRules = new ArrayList<>();
+        for(int i = 0; i < Math.min(sizeDecreasingRules.size(), sizeDecreasingRuleslimit); i++) {
+            Rule r = sizeDecreasingRules.get(i);
+            if(!addedRules.contains(i)) {
+                addedRules.add(i);
+                List<Rule.Equality> equalities = r.getEqualities();
+                String egg_rule = String.format("(%s %s %s %s :ruleset %s)", "rewrite", EggGen.circuitToGeneralizedOnlyRemoveQ(r.lhs, "c"), EggGen.circuitToGeneralizedOnlyRemoveQ(r.rhs, "c"), ":when (" + equalities.stream().map(e -> String.format("(%s %s %s)",  e.isEqual ? "=" : "!=", e.qubit1, e.qubit2)).collect(Collectors.joining(" ")) + ")", "opt1");
+                rewrites.add(egg_rule);
+            }
+        }
+        return rewrites;
+    }
+
+    record BurstResult(CircuitDAG out, boolean timedOut) {}
+
+    // One bounded saturation of input at the given depth. The caller has installed the rewrites; on an egglog
+    // timeout the input comes back unchanged.
+    static BurstResult burst(EggGen egraph, CircuitDAG input, int depth, Random chunkRandom) {
+        EggGen.Circuit parsedFull = QASMAstBuilder.parse(input.toQASM());
+        int totalGatesForEgraph = parsedFull.gates.size();
+        CircuitDAG candidateDAG;
+        egraph.resetTimeoutFlag();
+        if (totalGatesForEgraph > Params.EGRAPH_CHUNK_THRESHOLD) {
+            int window = Math.min(Params.EGRAPH_CHUNK_SIZE, totalGatesForEgraph);
+            int maxStart = totalGatesForEgraph - window;
+            int start = (maxStart > 0) ? chunkRandom.nextInt(maxStart + 1) : 0;
+            int end = start + window;
+            logger.debug("Chunked egraph: {} gates -> window [{}, {}) of size {}",
+                    totalGatesForEgraph, start, end, window);
+            EggGen.Circuit chunk = new EggGen.Circuit(new ArrayList<>(parsedFull.gates.subList(start, end)));
+            List<EggGen.Gate> optimizedGates = new ArrayList<>(parsedFull.gates.subList(0, start));
+            egraph.push();
+            try {
+                egraph.push();
+                String chunkName = egraph.addCircuit(chunk);
+                egraph.runN("const", 1);
+                egraph.runN("merge", 1);
+                EggGen.Circuit temp = egraph.extractCircuit(chunkName);
+                egraph.pop();
+                logger.debug("Rotation Merged");
+                chunkName = egraph.addCircuit(temp);
+                egraph.runN("opt1", depth);
+                EggGen.Circuit optChunk = egraph.extractCircuit(chunkName);
+                if (optChunk != null && optChunk.gates != null) {
+                    optimizedGates.addAll(optChunk.gates);
+                } else {
+                    optimizedGates.addAll(chunk.gates);
+                }
+            } catch (Exception ex) {
+                logger.warn("Chunk window [{}, {}) egraph failed: {} - keeping original window", start, end, ex.getClass().getSimpleName());
+                optimizedGates.addAll(chunk.gates);
+            } finally {
+                egraph.pop();
+            }
+            optimizedGates.addAll(parsedFull.gates.subList(end, totalGatesForEgraph));
+            EggGen.Circuit combined = new EggGen.Circuit(optimizedGates);
+            candidateDAG = QASMToDAGVisitor.parse(combined.toQASM());
+            logger.debug("Chunked ESAT Candidate Cost: " + candidateDAG.cost(Params.OPTIMIZATION_OBJECTIVE));
+        } else {
+            candidateDAG = input;
+            try {
+                egraph.push();
+                String name = egraph.addCircuit(parsedFull);
+                egraph.runN("const", 1);
+                egraph.runN("merge", 1);
+                EggGen.Circuit temp = egraph.extractCircuit(name);
+                egraph.pop();
+
+                name = egraph.addCircuit(temp);
+                logger.debug("Rotation Merged");
+                egraph.runN("opt1", depth);
+                EggGen.Circuit candidate = egraph.extractCircuit(name);
+                candidateDAG = QASMToDAGVisitor.parse(candidate.toQASM());
+                logger.debug("ESAT Candidate Cost: " + candidateDAG.cost(Params.OPTIMIZATION_OBJECTIVE));
+            } catch (Exception ex) {
+                logger.warn("Non-chunked egraph failed: {} - keeping input circuit",
+                        ex.getClass().getSimpleName());
+                candidateDAG = input;
+            }
+        }
+        if (egraph.timedOut()) {
+            candidateDAG = input;
+        }
+        return new BurstResult(candidateDAG, egraph.timedOut());
     }
 
     private boolean checkLinearCombination(EggGen.Circuit circuit, List<SymbolicSolve.SparseMatrix> basis, List<Integer> subspace, Map<String, Expr> symbolMap) throws IOException, InterruptedException {
@@ -3005,6 +3036,51 @@ public class Optimizer {
         } catch (Exception e) {
             System.err.println("writeOptimizedQasm failed: " + e.getMessage());
         }
+    }
+
+    static List<String> readLines(String path) throws IOException {
+        return new ArrayList<>(Files.readAllLines(Paths.get(path), StandardCharsets.UTF_8));
+    }
+
+    static List<MatrixConstrainedRule> readMatrixRules(String path) throws IOException {
+        List<MatrixConstrainedRule> symbRules = new ArrayList<>();
+        try (BufferedReader br = new BufferedReader(new FileReader(path, StandardCharsets.UTF_8))) {
+                String line;
+                while ((line = br.readLine()) != null) {
+                String[] comp = line.split("\\|");
+                String lhs = comp[0];
+                String rhs = comp[1];
+                String type = comp[2];
+                String matrix = comp[3];
+
+                Pattern matrixP = Pattern.compile("\\[(.*)\\]");
+                Matcher matcher = matrixP.matcher(matrix);
+                matcher.matches();
+                String matricesStr = matcher.group(1);
+                String[] matrices = matricesStr.split("::");
+                List<SymbolicSolve.SparseMatrix> matrixList = new ArrayList<>();
+                for(String m: matrices) {
+                        List<SymbolicSolve.SparseMatrix.MatrixEntry> sentries = new ArrayList<>();
+                        if(m.startsWith("Matrix(")) {
+                            String content = m.substring("Matrix(".length(), m.length() - 1);
+                            String[] entries = content.split(";");
+                            int rows = Integer.valueOf(entries[0]);
+                            int cols = Integer.valueOf(entries[1]);
+                            for(int i = 2; i < entries.length; i++) {
+                                String entry = entries[i].substring(1, entries[i].length() - 1);
+                                String[] elems = entry.split(", ");
+                                int row = Integer.valueOf(elems[0].trim());
+                                int col = Integer.valueOf(elems[1].trim());
+                                SymbolicSolve.Complex value = SymbolicSolve.parseComplex(elems[2]);
+                                sentries.add(new SymbolicSolve.SparseMatrix.MatrixEntry(row, col, value));
+                            }
+                            matrixList.add(new SymbolicSolve.SparseMatrix(rows, cols, sentries));
+                        }
+                }
+                symbRules.add(new MatrixConstrainedRule(lhs, rhs, matrixList, type));
+                }
+        }
+        return symbRules;
     }
 
     public static void main(String[] args) throws IOException {
@@ -3122,13 +3198,7 @@ public class Optimizer {
 
         List<String> commutative = new ArrayList<>();
         String g = cmd.getOptionValue("gateset");
-        FileReader fr = new FileReader("rules_" + g + ".txt", StandardCharsets.UTF_8);
-        try (BufferedReader br = new BufferedReader(fr)) {
-            String line;
-            while ((line = br.readLine()) != null) {
-                commutative.add(line);
-            }
-        }
+        commutative.addAll(readLines("rules_" + g + ".txt"));
 
         String benchmarkFile = cmd.getOptionValue("benchmark");
         logger.info("Benchmark: {}", benchmarkFile);
@@ -3143,12 +3213,7 @@ public class Optimizer {
         boolean useIlp = Boolean.valueOf(cmd.getOptionValue("useilp"));
         List<String> rules = new ArrayList<>();
 
-        try (BufferedReader br = new BufferedReader(new FileReader(rulesFile, StandardCharsets.UTF_8))) {
-            String line;
-            while ((line = br.readLine()) != null) {
-                rules.add(line);
-            }
-        }
+        rules.addAll(readLines(rulesFile));
 
         List<String> longrules = new ArrayList<>();
         if(longrulesFile != null) {
@@ -3176,42 +3241,7 @@ public class Optimizer {
         }
 
         if(symrulesFile != null) {
-            try (BufferedReader br = new BufferedReader(new FileReader(symrulesFile, StandardCharsets.UTF_8))) {
-                String line;
-                while ((line = br.readLine()) != null) {
-                String[] comp = line.split("\\|");
-                String lhs = comp[0];
-                String rhs = comp[1];
-                String type = comp[2];
-                String matrix = comp[3];
-
-                Pattern matrixP = Pattern.compile("\\[(.*)\\]");
-                Matcher matcher = matrixP.matcher(matrix);
-                matcher.matches();
-                String matricesStr = matcher.group(1);
-                String[] matrices = matricesStr.split("::");
-                List<SymbolicSolve.SparseMatrix> matrixList = new ArrayList<>();
-                for(String m: matrices) {
-                        List<SymbolicSolve.SparseMatrix.MatrixEntry> sentries = new ArrayList<>();
-                        if(m.startsWith("Matrix(")) {
-                            String content = m.substring("Matrix(".length(), m.length() - 1);
-                            String[] entries = content.split(";");
-                            int rows = Integer.valueOf(entries[0]);
-                            int cols = Integer.valueOf(entries[1]);
-                            for(int i = 2; i < entries.length; i++) {
-                                String entry = entries[i].substring(1, entries[i].length() - 1);
-                                String[] elems = entry.split(", ");
-                                int row = Integer.valueOf(elems[0].trim());
-                                int col = Integer.valueOf(elems[1].trim());
-                                SymbolicSolve.Complex value = SymbolicSolve.parseComplex(elems[2]);
-                                sentries.add(new SymbolicSolve.SparseMatrix.MatrixEntry(row, col, value));
-                            }
-                            matrixList.add(new SymbolicSolve.SparseMatrix(rows, cols, sentries));
-                        }
-                }
-                symbRules.add(new MatrixConstrainedRule(lhs, rhs, matrixList, type));
-                }
-            }
+            symbRules.addAll(readMatrixRules(symrulesFile));
         }
 
         String circuitString = new String(Files.readAllBytes(Paths.get(benchmarkFile)));

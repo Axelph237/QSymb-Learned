@@ -59,9 +59,9 @@ final class FileTrajectoryLog implements TrajectoryLog {
     }
 
     @Override
-    public void burst(int step, CircuitDAG in, CircuitDAG out, boolean timedOut, long wallMs) {
+    public void burst(int step, CircuitDAG in, CircuitDAG out, boolean timedOut, long wallMs, SymbSource symbSource) {
         bursts.write(new Burst(step, in.cost(Params.OPTIMIZATION_OBJECTIVE), out.cost(Params.OPTIMIZATION_OBJECTIVE),
-                timedOut, wallMs));
+                timedOut, wallMs, symbSource == null ? null : symbSource.step(), symbSource == null ? null : symbSource.ruleId()));
     }
 
     // Same normalization filterValidMatrixRules applies before EggAstBuilder.parseCircuit.
@@ -105,7 +105,7 @@ final class FileTrajectoryLog implements TrajectoryLog {
 
     private record State(String stateHash, int step, int cost, String qasm) {}
 
-    private record Burst(int step, int costIn, int costOut, boolean timedOut, long wallMs) {}
+    private record Burst(int step, int costIn, int costOut, boolean timedOut, long wallMs, Integer symbStep, Integer symbRuleId) {}
 
     private record Attempt(String stateHash, int step, int attempt, int ruleId, AttemptOutcome outcome, Integer costAfter, long wallMs) {
         Attempt {

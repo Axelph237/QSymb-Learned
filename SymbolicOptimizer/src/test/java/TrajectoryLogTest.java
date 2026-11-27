@@ -69,6 +69,7 @@ public class TrajectoryLogTest {
                 new UniformProposer(), threadLog);
         thread.run();
         assertEquals(null, thread.getResult(), "skipped rules leave no result");
+        assertEquals(-1, thread.acceptedRule(), "no accepted rule without a match");
 
         CircuitDAG rxx = QASMToDAGVisitor.parse(WITH_RXX);
         CircuitDAG rewritten = QASMToDAGVisitor.parse("OPENQASM 2.0;\ninclude \"qelib1.inc\";\nqreg q[2];\nrz(0.3) q[0];\n");
@@ -78,8 +79,8 @@ public class TrajectoryLogTest {
         manual.attempt(2, 1, AttemptOutcome.ACCEPTED, rewritten, 5);
         assertThrows(IllegalArgumentException.class, () -> manual.attempt(3, 0, AttemptOutcome.NO_MATCH, rxx, 1));
         assertThrows(IllegalArgumentException.class, () -> manual.attempt(3, 0, AttemptOutcome.ACCEPTED, null, 1));
-        log.burst(2, rxx, rewritten, false, 12);
-        log.burst(3, rewritten, rewritten, true, 7);
+        log.burst(2, rxx, rewritten, false, 12, null);
+        log.burst(3, rewritten, rewritten, true, 7, new TrajectoryLog.SymbSource(2, 1));
 
         JsonObject run = readJson(dir.resolve("run.json"));
         assertEquals(Set.of("run_id", "gateset", "circuit", "objective", "policy", "timeout_s", "temperature",
@@ -170,6 +171,10 @@ public class TrajectoryLogTest {
         assertEquals(0, bursts.get(0).get("cost_out").getAsInt());
         assertFalse(bursts.get(0).get("timed_out").getAsBoolean());
         assertTrue(bursts.get(1).get("timed_out").getAsBoolean());
+        assertEquals(Set.of("step", "cost_in", "cost_out", "timed_out", "wall_ms", "symb_step", "symb_rule_id"),
+                bursts.get(1).keySet(), "a burst fed by an accepted symbolic move names it");
+        assertEquals(2, bursts.get(1).get("symb_step").getAsInt());
+        assertEquals(1, bursts.get(1).get("symb_rule_id").getAsInt());
 
         Path sample = Paths.get(System.getProperty("basedir", "SymbolicOptimizer"), "target", "sample-log");
         Files.createDirectories(sample);

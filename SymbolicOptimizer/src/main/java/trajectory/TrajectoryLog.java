@@ -16,12 +16,15 @@ public interface TrajectoryLog {
         }
 
         @Override
-        public void burst(int step, CircuitDAG in, CircuitDAG out, boolean timedOut, long wallMs) {}
+        public void burst(int step, CircuitDAG in, CircuitDAG out, boolean timedOut, long wallMs, SymbSource symbSource) {}
     };
 
     AttemptLog state(int step, CircuitDAG circuit);
 
-    void burst(int step, CircuitDAG in, CircuitDAG out, boolean timedOut, long wallMs);
+    // symbSource names the accepted symbolic move whose result is in, or is null when in did not come from one.
+    void burst(int step, CircuitDAG in, CircuitDAG out, boolean timedOut, long wallMs, SymbSource symbSource);
+
+    record SymbSource(int step, int ruleId) {}
 
     interface AttemptLog {
         AttemptLog DISABLED = (attempt, ruleId, outcome, after, wallMs) -> {};
