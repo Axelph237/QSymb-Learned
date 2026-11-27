@@ -28,9 +28,10 @@ import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
 import com.google.gson.annotations.SerializedName;
 
-// Labels logged states offline (schemas/labels.schema.json). For each sampled state it tries every symbolic rule,
-// and for each rule that matches it runs the burst the optimizer would run next, once on the rewritten circuit and
-// once on the state itself. The gain of a rule is the difference between those two burst results.
+// Labels logged states offline (schemas/labels.schema.json). For each sampled state it tries every symbolic rule and
+// records whether it matched. With -gain, for each rule that matches it also runs the burst the optimizer would run
+// next, once on the rewritten circuit and once on the state itself; the gain of a rule is the difference between
+// those two burst results.
 public final class Densify {
     static final Gson GSON = new GsonBuilder()
             .setFieldNamingPolicy(FieldNamingPolicy.LOWER_CASE_WITH_UNDERSCORES)
@@ -51,13 +52,29 @@ public final class Densify {
 
     record RuleLabel(int ruleId, MatchOutcome outcome, long wallMs, Integer costAfter, BurstLabel burst) {
         RuleLabel {
-            if ((outcome == MatchOutcome.MATCHED) != (costAfter != null && burst != null)) {
-                throw new IllegalArgumentException("cost_after and burst are present exactly when the rule matched");
+            if ((outcome == MatchOutcome.MATCHED) != (costAfter != null)) {
+                throw new IllegalArgumentException("cost_after is present exactly when the rule matched");
+            }
+            if (burst != null && outcome != MatchOutcome.MATCHED) {
+                throw new IllegalArgumentException("only a matched rule has a burst");
             }
         }
     }
 
-    record Label(String stateHash, int step, int depth, long chunkSeed, BurstLabel base, List<RuleLabel> rules) {}
+    // depth, chunkSeed and base are set only with -gain, and then every matched rule carries its burst too.
+    record Label(String stateHash, int step, Integer depth, Long chunkSeed, BurstLabel base, List<RuleLabel> rules) {
+        Label {
+            boolean gain = base != null;
+            if ((depth != null) != gain || (chunkSeed != null) != gain) {
+                throw new IllegalArgumentException("depth, chunk_seed and base are present together");
+            }
+            for (RuleLabel r : rules) {
+                if (r.outcome() == MatchOutcome.MATCHED && (r.burst() != null) != gain) {
+                    throw new IllegalArgumentException("matched rules have a burst exactly when the label has a base");
+                }
+            }
+        }
+    }
 
     // The opt1 depth the SA loop uses for the burst after each step: it starts at 1, grows by one after every burst
     // that finishes until the ceiling, and after a timeout drops by one (floor 1) and stops growing.
@@ -89,6 +106,17 @@ public final class Densify {
         Collections.shuffle(todo, new Random(seed));
         int remaining = Math.max(0, max - (firstByHash.size() - todo.size()));
         return todo.subList(0, Math.min(todo.size(), remaining));
+    }
+
+    // Gate statements in a logged state's QASM, which has one statement per line.
+    static int gateCount(String qasm) {
+        int n = 0;
+        for (String line : qasm.split("\n")) {
+            String t = line.strip();
+            if (t.endsWith(";") && !t.startsWith("OPENQASM") && !t.startsWith("include")
+                    && !t.startsWith("qreg") && !t.startsWith("creg")) n++;
+        }
+        return n;
     }
 
     static void checkRuleKeys(List<String> loggedKeys, List<MatrixConstrainedRule> rules) {
@@ -132,14 +160,15 @@ public final class Densify {
         return new BurstLabel(result.out().cost(Params.OPTIMIZATION_OBJECTIVE), result.timedOut(), ms);
     }
 
-    Label label(LoggedState state, int depth, long seed) {
+    // gainDepth is the opt1 depth for the bursts, or null to record matches only.
+    Label label(LoggedState state, Integer gainDepth, long seed) {
         CircuitDAG circuit = QASMToDAGVisitor.parse(state.qasm());
         int cost = circuit.cost(Params.OPTIMIZATION_OBJECTIVE);
         if (cost != state.cost()) {
             throw new IllegalStateException("state " + state.stateHash() + " parses to cost " + cost + ", logged " + state.cost());
         }
-        long cs = chunkSeed(seed, state.stateHash());
-        BurstLabel base = burst(circuit, depth, cs);
+        Long cs = gainDepth == null ? null : chunkSeed(seed, state.stateHash());
+        BurstLabel base = gainDepth == null ? null : burst(circuit, gainDepth, cs);
         Set<String> gates = SymbolicThread.circuitGateNames(circuit);
         List<MononialRule> monomials = List.of();
         List<RuleLabel> rules = new ArrayList<>();
@@ -155,10 +184,10 @@ public final class Densify {
                 rules.add(new RuleLabel(idx, MatchOutcome.NO_MATCH, matchMs, null, null));
             } else {
                 rules.add(new RuleLabel(idx, MatchOutcome.MATCHED, matchMs, after.cost(Params.OPTIMIZATION_OBJECTIVE),
-                        burst(after, depth, cs)));
+                        gainDepth == null ? null : burst(after, gainDepth, cs)));
             }
         }
-        return new Label(state.stateHash(), state.step(), depth, cs, base, rules);
+        return new Label(state.stateHash(), state.step(), gainDepth, cs, base, rules);
     }
 
     private static long elapsedMs(long t0) {
@@ -200,6 +229,8 @@ public final class Densify {
         options.addOption(Option.builder("states").hasArg().desc("label at most this many distinct states (default all)").build());
         options.addOption(Option.builder("budget").hasArg().desc("start no new state after this many seconds").build());
         options.addOption(Option.builder("seed").hasArg().desc("sampling and chunk-window seed (default 0)").build());
+        options.addOption(Option.builder("gain").desc("also run the bursts that measure each match's gain").build());
+        options.addOption(Option.builder("maxgates").hasArg().desc("skip states with more gates than this (default no limit)").build());
         CommandLine cmd;
         try {
             cmd = new DefaultParser().parse(options, args);
@@ -213,6 +244,8 @@ public final class Densify {
         int maxStates = Integer.parseInt(cmd.getOptionValue("states", String.valueOf(Integer.MAX_VALUE)));
         long budgetNs = (long) (Double.parseDouble(cmd.getOptionValue("budget", "1e9")) * 1e9);
         long seed = Long.parseLong(cmd.getOptionValue("seed", "0"));
+        boolean gain = cmd.hasOption("gain");
+        int maxGates = Integer.parseInt(cmd.getOptionValue("maxgates", String.valueOf(Integer.MAX_VALUE)));
 
         JsonObject run = JsonParser.parseString(Files.readString(runDir.resolve("run.json"))).getAsJsonObject();
         String gateset = run.get("gateset").getAsString();
@@ -230,9 +263,13 @@ public final class Densify {
 
         Map<Integer, Integer> depths = depthAfterStep(readJsonl(runDir.resolve("bursts.jsonl"), LoggedBurst.class),
                 Integer.getInteger("egraph.depth.ceiling", 13));
-        List<LoggedState> todo = pick(readJsonl(runDir.resolve("states.jsonl"), LoggedState.class),
-                labeledHashes(out), maxStates, seed);
-        System.out.println("densify " + runDir + ": " + todo.size() + " states to label, " + matrices.size() + " rules");
+        List<LoggedState> states = readJsonl(runDir.resolve("states.jsonl"), LoggedState.class);
+        int logged = states.size();
+        states.removeIf(s -> gateCount(s.qasm()) > maxGates);
+        List<LoggedState> todo = pick(states, labeledHashes(out), maxStates, seed);
+        System.out.println("densify " + runDir + ": " + todo.size() + " states to label, " + matrices.size() + " rules, "
+                + (logged - states.size()) + " of " + logged + " logged states over " + maxGates + " gates, "
+                + (gain ? "with" : "without") + " gain bursts");
 
         Densify densify = new Densify(optimizer, egraph, rewrites, matrices, minSymb, maxSymb);
         Files.createDirectories(out.toAbsolutePath().getParent());
@@ -244,15 +281,17 @@ public final class Densify {
                     break;
                 }
                 long t0 = System.nanoTime();
-                Integer depth = depths.get(s.step());
-                if (depth == null) throw new IllegalStateException("no burst logged at step " + s.step());
+                Integer depth = null;
+                if (gain) {
+                    depth = depths.get(s.step());
+                    if (depth == null) throw new IllegalStateException("no burst logged at step " + s.step());
+                }
                 Label label = densify.label(s, depth, seed);
                 w.write(GSON.toJson(label));
                 w.write('\n');
                 w.flush();
                 long matched = label.rules().stream().filter(r -> r.outcome() == MatchOutcome.MATCHED).count();
-                System.out.printf("labeled step %d depth %d: %d matched, %.1fs%n", s.step(), label.depth(), matched,
-                        (System.nanoTime() - t0) / 1e9);
+                System.out.printf("labeled step %d: %d matched, %.1fs%n", s.step(), matched, (System.nanoTime() - t0) / 1e9);
             }
         }
         System.exit(0);

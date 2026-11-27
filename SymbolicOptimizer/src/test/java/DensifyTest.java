@@ -80,12 +80,32 @@ public class DensifyTest {
     }
 
     @Test
-    void ruleLabelCarriesCostAndBurstExactlyWhenMatched() {
+    void ruleLabelCarriesCostExactlyWhenMatchedAndABurstOnlyThen() {
         Densify.BurstLabel b = new Densify.BurstLabel(3, false, 10);
         new Densify.RuleLabel(0, Densify.MatchOutcome.MATCHED, 5, 4, b);
+        new Densify.RuleLabel(0, Densify.MatchOutcome.MATCHED, 5, 4, null);
         new Densify.RuleLabel(0, Densify.MatchOutcome.NO_MATCH, 5, null, null);
-        assertThrows(IllegalArgumentException.class, () -> new Densify.RuleLabel(0, Densify.MatchOutcome.MATCHED, 5, 4, null));
-        assertThrows(IllegalArgumentException.class, () -> new Densify.RuleLabel(0, Densify.MatchOutcome.NO_MATCH, 5, 4, b));
+        assertThrows(IllegalArgumentException.class, () -> new Densify.RuleLabel(0, Densify.MatchOutcome.MATCHED, 5, null, b));
+        assertThrows(IllegalArgumentException.class, () -> new Densify.RuleLabel(0, Densify.MatchOutcome.NO_MATCH, 5, 4, null));
+        assertThrows(IllegalArgumentException.class, () -> new Densify.RuleLabel(0, Densify.MatchOutcome.NO_MATCH, 5, null, b));
+    }
+
+    @Test
+    void labelHasBurstsEverywhereOrNowhere() {
+        Densify.BurstLabel b = new Densify.BurstLabel(3, false, 10);
+        List<Densify.RuleLabel> withBurst = List.of(new Densify.RuleLabel(0, Densify.MatchOutcome.MATCHED, 5, 4, b));
+        List<Densify.RuleLabel> matchOnly = List.of(new Densify.RuleLabel(0, Densify.MatchOutcome.MATCHED, 5, 4, null));
+        new Densify.Label("h", 1, 2, 3L, b, withBurst);
+        new Densify.Label("h", 1, null, null, null, matchOnly);
+        assertThrows(IllegalArgumentException.class, () -> new Densify.Label("h", 1, 2, 3L, b, matchOnly));
+        assertThrows(IllegalArgumentException.class, () -> new Densify.Label("h", 1, null, null, null, withBurst));
+        assertThrows(IllegalArgumentException.class, () -> new Densify.Label("h", 1, 2, null, b, withBurst));
+    }
+
+    @Test
+    void gateCountSkipsTheQasmHeader() {
+        String qasm = "OPENQASM 2.0;\ninclude \"qelib1.inc\";\nqreg q[3];\ncreg c[3];\nrz(-theta1) q[0];\ncx q[0],q[1];\nsx q[2];\n";
+        assertEquals(3, Densify.gateCount(qasm));
     }
 
     @Test
@@ -117,8 +137,15 @@ public class DensifyTest {
         assertTrue(hit.getAsJsonObject("burst").get("timed_out").getAsBoolean());
         assertFalse(j.getAsJsonObject("base").get("timed_out").getAsBoolean());
 
+        Densify.Label matchOnly = new Densify.Label("cd".repeat(32), 4, null, null, null, List.of(
+                new Densify.RuleLabel(0, Densify.MatchOutcome.NO_MATCH, 12, null, null),
+                new Densify.RuleLabel(1, Densify.MatchOutcome.MATCHED, 30, 7, null)));
+        JsonObject m = JsonParser.parseString(Densify.GSON.toJson(matchOnly)).getAsJsonObject();
+        assertEquals(Set.of("state_hash", "step", "rules"), m.keySet());
+        assertEquals(Set.of("rule_id", "outcome", "wall_ms", "cost_after"), m.getAsJsonArray("rules").get(1).getAsJsonObject().keySet());
+
         Path sample = Paths.get(System.getProperty("basedir", "SymbolicOptimizer"), "target", "sample-labels.jsonl");
         Files.createDirectories(sample.getParent());
-        Files.writeString(sample, Densify.GSON.toJson(label) + "\n", StandardCharsets.UTF_8);
+        Files.writeString(sample, Densify.GSON.toJson(label) + "\n" + Densify.GSON.toJson(matchOnly) + "\n", StandardCharsets.UTF_8);
     }
 }
