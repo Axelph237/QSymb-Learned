@@ -2586,10 +2586,10 @@ public class Optimizer {
         logger.debug("Final Circuit: {}", bestCircuit.toQASM());
     }
 
-    public void optimize_SA(EggGen.ConstrainedCircuit circuit, List<String> rules, List<String> longrules, List<MatrixConstrainedRule> symbRules, List<MononialRule> symbMonomialRules, int rule_limit, int symb_rule_limit, int min_symb_size, int max_symb_size, int timeout, boolean useSymb, List<String> commutative, boolean ilp, String gateset, RuleProposer proposer, TrajectoryLog.Opener openTrajectory) {
+    public void optimize_SA(EggGen.ConstrainedCircuit circuit, List<String> rules, List<String> longrules, List<MatrixConstrainedRule> symbRules, List<MononialRule> symbMonomialRules, int rule_limit, int symb_rule_limit, int min_symb_size, int max_symb_size, int timeout, boolean useSymb, List<String> commutative, boolean ilp, String gateset, RuleProposer proposer, TrajectoryLog.Opener openTrajectory, SAControl control) {
         EggGen egraph = newBurstEgraph(commutative);
         List<String> concreteRewrites = concreteRewrites(rules, gateset);
-        int k = Integer.getInteger("longrule.k", 1);
+        int k = control.startStep();
         logger.debug("Filtering Valid Long Rules.txt (reverse={})", LONGRULE_REVERSE);
         List<String> validLongRules = LONGRULE_REVERSE
                 ? filterValidLongRules(longrules, gateset)
@@ -2613,9 +2613,9 @@ public class Optimizer {
         CircuitDAG bestOptimized = QASMToDAGVisitor.parse(instantiatedCircuit.toQASM());
         bestCircuitOverall = bestOptimized;
 
-        Random random = new Random(Params.SA_SEED);
-        Random symbRandom = new Random(Params.SA_SEED + 1);
-        Random chunkRandom = new Random(Params.SA_SEED + 2);
+        Random random = new Random(control.seed());
+        Random symbRandom = new Random(control.seed() + 1);
+        Random chunkRandom = new Random(control.seed() + 2);
         long startTime = System.nanoTime();
         CircuitDAG optimized = bestOptimized;
         Map<MatrixConstrainedRule, Integer> symbRulesUsed = new HashMap<>();
@@ -2627,7 +2627,7 @@ public class Optimizer {
         int egraphRuleReduction2q = 0;
         CircuitComparator circuitComparator = new CircuitComparator(Params.OPTIMIZATION_OBJECTIVE);
         PriorityQueue<CircuitDAG> q = new PriorityQueue<>(circuitComparator);
-        if(ilp) {
+        if(ilp && control.initialIlp()) {
             logger.debug("Performing initial ILP compaction...");
             optimized = IlpCompactor.compact(optimized);
             logger.debug("Initial ILP compaction done.");
@@ -2636,8 +2636,10 @@ public class Optimizer {
         SymbolicThread symbolicThread = null;
         int symbolicThreadStep = -1;
         final int EGRAPH_DEPTH_CEILING = Integer.getInteger("egraph.depth.ceiling", 13);
-        int egraphDepth = 1;
-        boolean egraphDepthFrozen = false;
+        int egraphDepth = control.startDepth();
+        boolean egraphDepthFrozen = control.startDepthFrozen();
+        CircuitDAG pendingSymbolic = control.firstSymbolic();
+        int steps = 0;
         while(!q.isEmpty()) {
             logger.debug("Current Depth: {}", k);
             egraph.push();
@@ -2715,7 +2717,10 @@ public class Optimizer {
                     c.cost(CircuitDAG.OptObj.TOTAL), glob_candidate.cost(CircuitDAG.OptObj.TOTAL));
             CircuitDAG egraphInput = glob_candidate;
             TrajectoryLog.SymbSource symbSource = null;
-            if (useSymb && symbolicThread != null && !symbolicThread.isAlive()) {
+            if (pendingSymbolic != null) {
+                egraphInput = pendingSymbolic;
+                pendingSymbolic = null;
+            } else if (useSymb && symbolicThread != null && !symbolicThread.isAlive()) {
                 CircuitDAG symbResult = symbolicThread.getResult();
                 if (symbolicThread.acceptedRule() >= 0) {
                     symbSource = new TrajectoryLog.SymbSource(symbolicThreadStep, symbolicThread.acceptedRule());
@@ -2766,12 +2771,25 @@ public class Optimizer {
                 symbolicThread.setDaemon(true);
                 symbolicThread.start();
                 symbolicThreadStep = k;
+                if (control.synchronousSymbolic()) {
+                    try {
+                        symbolicThread.join();
+                    } catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                        throw new IllegalStateException("interrupted while waiting for the symbolic thread", e);
+                    }
+                }
             }
 
             if (!egraph.timedOut()) {
                 egraph.pop();
             }
             k++;
+            steps++;
+            int bestCost = bestOptimized.cost(Params.OPTIMIZATION_OBJECTIVE);
+            if (!q.isEmpty()) bestCost = Math.min(bestCost, q.peek().cost(Params.OPTIMIZATION_OBJECTIVE));
+            control.onStep().accept(bestCost);
+            if (steps >= control.maxSteps()) break;
 
             long endTime = System.nanoTime();
             long duration = endTime - startTime;
@@ -2780,6 +2798,8 @@ public class Optimizer {
                 break;
             }
         }
+        // A rollout calls optimize_SA many times in one JVM, and each call starts its own egglog process.
+        egraph.stopEgglogREPL();
         logger.info("Final Gate Size: {}", bestOptimized.cost(CircuitDAG.OptObj.TOTAL));
         logger.info("Final 2q: {}", bestOptimized.cost(CircuitDAG.OptObj.TWO_Q));
         logger.debug("Final Circuit: {}", bestOptimized.toQASM());
@@ -3290,7 +3310,7 @@ public class Optimizer {
                             minSymb, maxSymb, Params.SA_SEED, java.time.Instant.now().toString()),
                     TrajectoryLog.singleQRegisterSize(circuitString));
             optimizer.optimize_SA(new EggGen.ConstrainedCircuit(circuit, new EggGen.Permutation(new ArrayList<>())), rules, longrules, symbRules, symbRulesMonomials, 1, 1, minSymb, maxSymb, timeoutint, useSymb, commutative, useIlp, g,
-                    proposerFactory.get(), trajectory);
+                    proposerFactory.get(), trajectory, SAControl.normal());
         } else if(modeStr.equals("BEAMN")) {
             int minSymb = cmd.getOptionValue("minSymbSize") != null ? Integer.valueOf(cmd.getOptionValue("minSymbSize")) : 10;
             int maxSymb = cmd.getOptionValue("maxSymbSize") != null ? Integer.valueOf(cmd.getOptionValue("maxSymbSize")) : 20;

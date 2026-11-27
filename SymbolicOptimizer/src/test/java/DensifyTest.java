@@ -27,14 +27,19 @@ public class DensifyTest {
 
     @Test
     void depthGrowsToTheCeilingThenHolds() {
-        Map<Integer, Integer> d = Densify.depthAfterStep(bursts(false, false, false, false, false), 4);
-        assertEquals(List.of(2, 3, 4, 4, 4), List.of(d.get(1), d.get(2), d.get(3), d.get(4), d.get(5)));
+        Map<Integer, Densify.DepthState> d = Densify.depthAfterStep(bursts(false, false, false, false, false), 4);
+        assertEquals(List.of(2, 3, 4, 4, 4), List.of(d.get(1).depth(), d.get(2).depth(), d.get(3).depth(), d.get(4).depth(), d.get(5).depth()));
+        assertEquals(List.of(false, false, false, true, true),
+                List.of(d.get(1).frozen(), d.get(2).frozen(), d.get(3).frozen(), d.get(4).frozen(), d.get(5).frozen()));
     }
 
     @Test
     void timeoutDropsDepthOnceAndFreezesIt() {
-        Map<Integer, Integer> d = Densify.depthAfterStep(bursts(false, false, true, false, true, true), 13);
-        assertEquals(List.of(2, 3, 2, 2, 1, 1), List.of(d.get(1), d.get(2), d.get(3), d.get(4), d.get(5), d.get(6)));
+        Map<Integer, Densify.DepthState> d = Densify.depthAfterStep(bursts(false, false, true, false, true, true), 13);
+        assertEquals(List.of(2, 3, 2, 2, 1, 1),
+                List.of(d.get(1).depth(), d.get(2).depth(), d.get(3).depth(), d.get(4).depth(), d.get(5).depth(), d.get(6).depth()));
+        assertFalse(d.get(2).frozen());
+        assertTrue(d.get(3).frozen());
     }
 
     @Test
@@ -82,30 +87,73 @@ public class DensifyTest {
     @Test
     void ruleLabelCarriesCostExactlyWhenMatchedAndABurstOnlyThen() {
         Densify.BurstLabel b = new Densify.BurstLabel(3, false, 10);
-        new Densify.RuleLabel(0, Densify.MatchOutcome.MATCHED, 5, 4, b);
-        new Densify.RuleLabel(0, Densify.MatchOutcome.MATCHED, 5, 4, null);
-        new Densify.RuleLabel(0, Densify.MatchOutcome.NO_MATCH, 5, null, null);
-        assertThrows(IllegalArgumentException.class, () -> new Densify.RuleLabel(0, Densify.MatchOutcome.MATCHED, 5, null, b));
-        assertThrows(IllegalArgumentException.class, () -> new Densify.RuleLabel(0, Densify.MatchOutcome.NO_MATCH, 5, 4, null));
-        assertThrows(IllegalArgumentException.class, () -> new Densify.RuleLabel(0, Densify.MatchOutcome.NO_MATCH, 5, null, b));
+        new Densify.RuleLabel(0, Densify.MatchOutcome.MATCHED, 5, 4, b, null);
+        new Densify.RuleLabel(0, Densify.MatchOutcome.MATCHED, 5, 4, null, null);
+        new Densify.RuleLabel(0, Densify.MatchOutcome.NO_MATCH, 5, null, null, null);
+        assertThrows(IllegalArgumentException.class, () -> new Densify.RuleLabel(0, Densify.MatchOutcome.MATCHED, 5, null, b, null));
+        assertThrows(IllegalArgumentException.class, () -> new Densify.RuleLabel(0, Densify.MatchOutcome.NO_MATCH, 5, 4, null, null));
+        assertThrows(IllegalArgumentException.class, () -> new Densify.RuleLabel(0, Densify.MatchOutcome.NO_MATCH, 5, null, b, null));
     }
 
     @Test
     void labelHasBurstsEverywhereOrNowhere() {
         Densify.BurstLabel b = new Densify.BurstLabel(3, false, 10);
-        List<Densify.RuleLabel> withBurst = List.of(new Densify.RuleLabel(0, Densify.MatchOutcome.MATCHED, 5, 4, b));
-        List<Densify.RuleLabel> matchOnly = List.of(new Densify.RuleLabel(0, Densify.MatchOutcome.MATCHED, 5, 4, null));
-        new Densify.Label("h", 1, 2, 3L, b, withBurst);
-        new Densify.Label("h", 1, null, null, null, matchOnly);
-        assertThrows(IllegalArgumentException.class, () -> new Densify.Label("h", 1, 2, 3L, b, matchOnly));
-        assertThrows(IllegalArgumentException.class, () -> new Densify.Label("h", 1, null, null, null, withBurst));
-        assertThrows(IllegalArgumentException.class, () -> new Densify.Label("h", 1, 2, null, b, withBurst));
+        List<Densify.RuleLabel> withBurst = List.of(new Densify.RuleLabel(0, Densify.MatchOutcome.MATCHED, 5, 4, b, null));
+        List<Densify.RuleLabel> matchOnly = List.of(new Densify.RuleLabel(0, Densify.MatchOutcome.MATCHED, 5, 4, null, null));
+        new Densify.Label("h", 1, 2, 3L, b, null, withBurst);
+        new Densify.Label("h", 1, null, null, null, null, matchOnly);
+        assertThrows(IllegalArgumentException.class, () -> new Densify.Label("h", 1, 2, 3L, b, null, matchOnly));
+        assertThrows(IllegalArgumentException.class, () -> new Densify.Label("h", 1, null, null, null, null, withBurst));
+        assertThrows(IllegalArgumentException.class, () -> new Densify.Label("h", 1, 2, null, b, null, withBurst));
     }
 
     @Test
     void gateCountSkipsTheQasmHeader() {
         String qasm = "OPENQASM 2.0;\ninclude \"qelib1.inc\";\nqreg q[3];\ncreg c[3];\nrz(-theta1) q[0];\ncx q[0],q[1];\nsx q[2];\n";
         assertEquals(3, Densify.gateCount(qasm));
+    }
+
+    @Test
+    void longRulesAreReversedLikeOptimizeSh() {
+        // Expected lines are optimize.sh's reversal loop run on the same input.
+        List<String> in = List.of("cx q0,q1; rz(a) q0; | rz(a) q0; cx q0,q1;", "h q0; h q0; | ",
+                "x q0; | sx q0; sx q0; when a | b", "p | q | r", "", "a | b when c when d");
+        assertEquals(List.of("rz(a) q0; cx q0,q1; | cx q0,q1; rz(a) q0;", " | h q0; h q0;",
+                "sx q0; sx q0; | x q0; when a | b", "q | r | p | q", "b when c | a when c when d"),
+                Densify.reversedLongRules(in));
+    }
+
+    @Test
+    void shardsPartitionStatesByHash() {
+        List<String> hashes = new ArrayList<>();
+        for (int i = 0; i < 40; i++) hashes.add(FileTrajectoryLog.sha256("state" + i));
+        int[] counts = new int[4];
+        for (String h : hashes) {
+            int shard = Densify.shardOf(h, 4);
+            assertEquals(shard, Densify.shardOf(h, 4));
+            counts[shard]++;
+        }
+        for (int c : counts) assertTrue(c > 0, "every shard gets states");
+        assertEquals(0, Densify.shardOf(hashes.get(0), 1));
+    }
+
+    @Test
+    void rolloutSeedsAreDistinctAndDependOnTheState() {
+        List<Long> a = Densify.rolloutSeeds(0, "ab".repeat(32), 4);
+        assertEquals(4, Set.copyOf(a).size());
+        assertEquals(a, Densify.rolloutSeeds(0, "ab".repeat(32), 4));
+        assertFalse(a.equals(Densify.rolloutSeeds(0, "cd".repeat(32), 4)));
+    }
+
+    @Test
+    void rolloutsAppearOnlyWithTheLabelsRollouts() {
+        Densify.RolloutLabel arm = new Densify.RolloutLabel(List.of(List.of(5, 4)), 10);
+        Densify.Rollouts rollouts = new Densify.Rollouts(2, List.of(7L), arm);
+        List<Densify.RuleLabel> rules = List.of(new Densify.RuleLabel(0, Densify.MatchOutcome.MATCHED, 5, 4, null, arm));
+        new Densify.Label("h", 1, null, null, null, rollouts, rules);
+        assertThrows(IllegalArgumentException.class, () -> new Densify.Label("h", 1, null, null, null, null, rules));
+        assertThrows(IllegalArgumentException.class,
+                () -> new Densify.RuleLabel(0, Densify.MatchOutcome.NO_MATCH, 5, null, null, arm));
     }
 
     @Test
@@ -121,10 +169,10 @@ public class DensifyTest {
     @Test
     void labelSerializesToTheSchemaShape() throws Exception {
         Densify.BurstLabel base = new Densify.BurstLabel(7, false, 120);
-        Densify.Label label = new Densify.Label("ab".repeat(32), 3, 4, 99L, base, List.of(
-                new Densify.RuleLabel(0, Densify.MatchOutcome.SKIPPED_GATES, 0, null, null),
-                new Densify.RuleLabel(1, Densify.MatchOutcome.NO_MATCH, 12, null, null),
-                new Densify.RuleLabel(2, Densify.MatchOutcome.MATCHED, 30, 7, new Densify.BurstLabel(5, true, 60000))));
+        Densify.Label label = new Densify.Label("ab".repeat(32), 3, 4, 99L, base, null, List.of(
+                new Densify.RuleLabel(0, Densify.MatchOutcome.SKIPPED_GATES, 0, null, null, null),
+                new Densify.RuleLabel(1, Densify.MatchOutcome.NO_MATCH, 12, null, null, null),
+                new Densify.RuleLabel(2, Densify.MatchOutcome.MATCHED, 30, 7, new Densify.BurstLabel(5, true, 60000), null)));
         JsonObject j = JsonParser.parseString(Densify.GSON.toJson(label)).getAsJsonObject();
         assertEquals(Set.of("state_hash", "step", "depth", "chunk_seed", "base", "rules"), j.keySet());
         assertEquals(Set.of("cost_out", "timed_out", "wall_ms"), j.getAsJsonObject("base").keySet());
@@ -137,15 +185,29 @@ public class DensifyTest {
         assertTrue(hit.getAsJsonObject("burst").get("timed_out").getAsBoolean());
         assertFalse(j.getAsJsonObject("base").get("timed_out").getAsBoolean());
 
-        Densify.Label matchOnly = new Densify.Label("cd".repeat(32), 4, null, null, null, List.of(
-                new Densify.RuleLabel(0, Densify.MatchOutcome.NO_MATCH, 12, null, null),
-                new Densify.RuleLabel(1, Densify.MatchOutcome.MATCHED, 30, 7, null)));
+        Densify.Label matchOnly = new Densify.Label("cd".repeat(32), 4, null, null, null, null, List.of(
+                new Densify.RuleLabel(0, Densify.MatchOutcome.NO_MATCH, 12, null, null, null),
+                new Densify.RuleLabel(1, Densify.MatchOutcome.MATCHED, 30, 7, null, null)));
         JsonObject m = JsonParser.parseString(Densify.GSON.toJson(matchOnly)).getAsJsonObject();
         assertEquals(Set.of("state_hash", "step", "rules"), m.keySet());
         assertEquals(Set.of("rule_id", "outcome", "wall_ms", "cost_after"), m.getAsJsonArray("rules").get(1).getAsJsonObject().keySet());
 
+        Densify.RolloutLabel arm = new Densify.RolloutLabel(List.of(List.of(9, 8), List.of(9, 9)), 2000);
+        Densify.Label withRollouts = new Densify.Label("ef".repeat(32), 5, null, null, null,
+                new Densify.Rollouts(2, List.of(11L, 12L), arm), List.of(
+                new Densify.RuleLabel(0, Densify.MatchOutcome.MATCHED, 30, 9, null, arm),
+                new Densify.RuleLabel(1, Densify.MatchOutcome.MATCHED, 30, 12, null, null),
+                new Densify.RuleLabel(2, Densify.MatchOutcome.NO_MATCH, 12, null, null, null)));
+        JsonObject r = JsonParser.parseString(Densify.GSON.toJson(withRollouts)).getAsJsonObject();
+        assertEquals(Set.of("state_hash", "step", "rollouts", "rules"), r.keySet());
+        assertEquals(Set.of("horizon", "seeds", "base"), r.getAsJsonObject("rollouts").keySet());
+        assertEquals(Set.of("costs", "wall_ms"), r.getAsJsonObject("rollouts").getAsJsonObject("base").keySet());
+        assertEquals(Set.of("rule_id", "outcome", "wall_ms", "cost_after", "rollout"),
+                r.getAsJsonArray("rules").get(0).getAsJsonObject().keySet());
+
         Path sample = Paths.get(System.getProperty("basedir", "SymbolicOptimizer"), "target", "sample-labels.jsonl");
         Files.createDirectories(sample.getParent());
-        Files.writeString(sample, Densify.GSON.toJson(label) + "\n" + Densify.GSON.toJson(matchOnly) + "\n", StandardCharsets.UTF_8);
+        Files.writeString(sample, Densify.GSON.toJson(label) + "\n" + Densify.GSON.toJson(matchOnly) + "\n"
+                + Densify.GSON.toJson(withRollouts) + "\n", StandardCharsets.UTF_8);
     }
 }

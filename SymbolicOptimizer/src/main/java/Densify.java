@@ -31,7 +31,9 @@ import com.google.gson.annotations.SerializedName;
 // Labels logged states offline (schemas/labels.schema.json). For each sampled state it tries every symbolic rule and
 // records whether it matched. With -gain, for each rule that matches it also runs the burst the optimizer would run
 // next, once on the rewritten circuit and once on the state itself; the gain of a rule is the difference between
-// those two burst results.
+// those two burst results. With -rollouts, it instead continues the optimizer itself for -horizon iterations from the
+// state, once per seed with no symbolic move and once per seed after each accepted match, recording the best cost
+// after every iteration.
 public final class Densify {
     static final Gson GSON = new GsonBuilder()
             .setFieldNamingPolicy(FieldNamingPolicy.LOWER_CASE_WITH_UNDERSCORES)
@@ -50,19 +52,27 @@ public final class Densify {
 
     record BurstLabel(int costOut, boolean timedOut, long wallMs) {}
 
-    record RuleLabel(int ruleId, MatchOutcome outcome, long wallMs, Integer costAfter, BurstLabel burst) {
+    // costs.get(i).get(h) is the best cost after iteration h + 1 of the rollout with seed i.
+    record RolloutLabel(List<List<Integer>> costs, long wallMs) {}
+
+    record Rollouts(int horizon, List<Long> seeds, RolloutLabel base) {}
+
+    record RuleLabel(int ruleId, MatchOutcome outcome, long wallMs, Integer costAfter, BurstLabel burst, RolloutLabel rollout) {
         RuleLabel {
             if ((outcome == MatchOutcome.MATCHED) != (costAfter != null)) {
                 throw new IllegalArgumentException("cost_after is present exactly when the rule matched");
             }
-            if (burst != null && outcome != MatchOutcome.MATCHED) {
-                throw new IllegalArgumentException("only a matched rule has a burst");
+            if ((burst != null || rollout != null) && outcome != MatchOutcome.MATCHED) {
+                throw new IllegalArgumentException("only a matched rule has a burst or a rollout");
             }
         }
     }
 
-    // depth, chunkSeed and base are set only with -gain, and then every matched rule carries its burst too.
-    record Label(String stateHash, int step, Integer depth, Long chunkSeed, BurstLabel base, List<RuleLabel> rules) {
+    // depth, chunkSeed and base are set only with -gain, and then every matched rule carries its burst too. rollouts
+    // is set only with -rollouts, and then every match the optimizer would accept (cost_after at most the state's
+    // cost) carries its rollout. A rejected move leaves the state unchanged, so its rollout is the base rollout.
+    record Label(String stateHash, int step, Integer depth, Long chunkSeed, BurstLabel base, Rollouts rollouts,
+                 List<RuleLabel> rules) {
         Label {
             boolean gain = base != null;
             if ((depth != null) != gain || (chunkSeed != null) != gain) {
@@ -72,16 +82,21 @@ public final class Densify {
                 if (r.outcome() == MatchOutcome.MATCHED && (r.burst() != null) != gain) {
                     throw new IllegalArgumentException("matched rules have a burst exactly when the label has a base");
                 }
+                if (rollouts == null && r.rollout() != null) {
+                    throw new IllegalArgumentException("a rule has a rollout but the label has no rollouts");
+                }
             }
         }
     }
 
+    record DepthState(int depth, boolean frozen) {}
+
     // The opt1 depth the SA loop uses for the burst after each step: it starts at 1, grows by one after every burst
     // that finishes until the ceiling, and after a timeout drops by one (floor 1) and stops growing.
-    static Map<Integer, Integer> depthAfterStep(List<LoggedBurst> bursts, int ceiling) {
+    static Map<Integer, DepthState> depthAfterStep(List<LoggedBurst> bursts, int ceiling) {
         List<LoggedBurst> ordered = new ArrayList<>(bursts);
         ordered.sort((a, b) -> Integer.compare(a.step(), b.step()));
-        Map<Integer, Integer> out = new HashMap<>();
+        Map<Integer, DepthState> out = new HashMap<>();
         int depth = 1;
         boolean frozen = false;
         for (LoggedBurst b : ordered) {
@@ -92,7 +107,7 @@ public final class Densify {
                 if (depth >= ceiling) frozen = true;
                 else depth++;
             }
-            out.put(b.step(), depth);
+            out.put(b.step(), new DepthState(depth, frozen));
         }
         return out;
     }
@@ -132,20 +147,77 @@ public final class Densify {
         return seed * 1_000_003L + Long.parseUnsignedLong(stateHash.substring(0, 15), 16);
     }
 
+    static int shardOf(String stateHash, int shards) {
+        return (int) Long.remainderUnsigned(Long.parseUnsignedLong(stateHash.substring(0, 15), 16), shards);
+    }
+
+    static List<Long> rolloutSeeds(long seed, String stateHash, int n) {
+        List<Long> out = new ArrayList<>();
+        for (int i = 0; i < n; i++) out.add(chunkSeed(seed, stateHash) + 7919L * (i + 1));
+        return out;
+    }
+
+    // optimize.sh's -lr file for nam and ibmnew: each "lhs | rhs when cond" line of the -r file with its sides swapped.
+    static List<String> reversedLongRules(List<String> rules) {
+        List<String> out = new ArrayList<>();
+        for (String line : rules) {
+            if (line.isEmpty()) continue;
+            String cond = "";
+            String body = line;
+            if (line.contains(" when ")) {
+                cond = " when " + line.substring(line.indexOf(" when ") + 6);
+                body = line.substring(0, line.lastIndexOf(" when "));
+            }
+            String lhs = body.substring(0, body.lastIndexOf(" | "));
+            String rhs = body.substring(body.indexOf(" | ") + 3);
+            out.add(rhs + " | " + lhs + cond);
+        }
+        return out;
+    }
+
+    // Everything optimize_SA needs besides the start state, as optimize.sh passes it: -ilp true, -symb true, uniform
+    // proposals, and the reversed concrete rules as long rules.
+    record RolloutSetup(List<String> rules, List<String> longRules, List<MatrixConstrainedRule> symbRules,
+                        List<String> commutative, String gateset, int minSymb, int maxSymb, int horizon, int seeds) {}
     private final EggGen egraph;
     private final List<String> rewrites;
     private final Optimizer optimizer;
     private final List<MatrixConstrainedRule> matrices;
     private final int minSymb;
     private final int maxSymb;
+    private final RolloutSetup rollout;
 
-    Densify(Optimizer optimizer, EggGen egraph, List<String> rewrites, List<MatrixConstrainedRule> matrices, int minSymb, int maxSymb) {
+    Densify(Optimizer optimizer, EggGen egraph, List<String> rewrites, List<MatrixConstrainedRule> matrices, int minSymb,
+            int maxSymb, RolloutSetup rollout) {
         this.optimizer = optimizer;
         this.egraph = egraph;
         this.rewrites = rewrites;
         this.matrices = matrices;
         this.minSymb = minSymb;
         this.maxSymb = maxSymb;
+        this.rollout = rollout;
+    }
+
+    // The best cost after each of rollout.horizon() iterations of optimize_SA, continuing the run after loggedStep.
+    private List<Integer> rollout(CircuitDAG state, CircuitDAG firstSymbolic, int loggedStep, DepthState depth, long seed) {
+        List<Integer> costs = new ArrayList<>();
+        EggGen.Circuit circuit = QASMAstBuilder.parse(state.toQASM());
+        optimizer.optimize_SA(new EggGen.ConstrainedCircuit(circuit, new EggGen.Permutation(new ArrayList<>())),
+                rollout.rules(), rollout.longRules(), rollout.symbRules(), new ArrayList<>(), 1, 1,
+                rollout.minSymb(), rollout.maxSymb(), Integer.MAX_VALUE, true, rollout.commutative(), true,
+                rollout.gateset(), new UniformProposer(), TrajectoryLog.Opener.DISABLED,
+                SAControl.rollout(seed, loggedStep, depth.depth(), depth.frozen(), firstSymbolic, rollout.horizon(), costs::add));
+        if (costs.size() != rollout.horizon()) {
+            throw new IllegalStateException("rollout ran " + costs.size() + " of " + rollout.horizon() + " iterations");
+        }
+        return costs;
+    }
+
+    private RolloutLabel rollouts(CircuitDAG state, CircuitDAG firstSymbolic, int loggedStep, DepthState depth, List<Long> seeds) {
+        long t0 = System.nanoTime();
+        List<List<Integer>> costs = new ArrayList<>();
+        for (long s : seeds) costs.add(rollout(state, firstSymbolic, loggedStep, depth, s));
+        return new RolloutLabel(costs, elapsedMs(t0));
     }
 
     // Same install, burst, and cleanup sequence as one optimize_SA iteration.
@@ -160,8 +232,9 @@ public final class Densify {
         return new BurstLabel(result.out().cost(Params.OPTIMIZATION_OBJECTIVE), result.timedOut(), ms);
     }
 
-    // gainDepth is the opt1 depth for the bursts, or null to record matches only.
-    Label label(LoggedState state, Integer gainDepth, long seed) {
+    // gainDepth is the opt1 depth for the gain bursts, or null for none. depth is the run's depth schedule after the
+    // state's step; it is needed only for rollouts.
+    Label label(LoggedState state, Integer gainDepth, DepthState depth, long seed) {
         CircuitDAG circuit = QASMToDAGVisitor.parse(state.qasm());
         int cost = circuit.cost(Params.OPTIMIZATION_OBJECTIVE);
         if (cost != state.cost()) {
@@ -169,25 +242,31 @@ public final class Densify {
         }
         Long cs = gainDepth == null ? null : chunkSeed(seed, state.stateHash());
         BurstLabel base = gainDepth == null ? null : burst(circuit, gainDepth, cs);
+        List<Long> seeds = rollout == null ? null : rolloutSeeds(seed, state.stateHash(), rollout.seeds());
+        Rollouts rollouts = rollout == null ? null
+                : new Rollouts(rollout.horizon(), seeds, rollouts(circuit, null, state.step(), depth, seeds));
         Set<String> gates = SymbolicThread.circuitGateNames(circuit);
         List<MononialRule> monomials = List.of();
         List<RuleLabel> rules = new ArrayList<>();
         for (int idx = 0; idx < matrices.size(); idx++) {
             long t0 = System.nanoTime();
             if (SymbolicThread.lacksGates(monomials, matrices, idx, gates)) {
-                rules.add(new RuleLabel(idx, MatchOutcome.SKIPPED_GATES, elapsedMs(t0), null, null));
+                rules.add(new RuleLabel(idx, MatchOutcome.SKIPPED_GATES, elapsedMs(t0), null, null, null));
                 continue;
             }
             CircuitDAG after = SymbolicThread.rewrite(optimizer, circuit, monomials, matrices, idx, minSymb, maxSymb);
             long matchMs = elapsedMs(t0);
             if (after == null) {
-                rules.add(new RuleLabel(idx, MatchOutcome.NO_MATCH, matchMs, null, null));
+                rules.add(new RuleLabel(idx, MatchOutcome.NO_MATCH, matchMs, null, null, null));
             } else {
-                rules.add(new RuleLabel(idx, MatchOutcome.MATCHED, matchMs, after.cost(Params.OPTIMIZATION_OBJECTIVE),
-                        gainDepth == null ? null : burst(after, gainDepth, cs)));
+                int costAfter = after.cost(Params.OPTIMIZATION_OBJECTIVE);
+                boolean accepted = costAfter <= cost;
+                rules.add(new RuleLabel(idx, MatchOutcome.MATCHED, matchMs, costAfter,
+                        gainDepth == null ? null : burst(after, gainDepth, cs),
+                        rollouts == null || !accepted ? null : rollouts(circuit, after, state.step(), depth, seeds)));
             }
         }
-        return new Label(state.stateHash(), state.step(), gainDepth, cs, base, rules);
+        return new Label(state.stateHash(), state.step(), gainDepth, cs, base, rollouts, rules);
     }
 
     private static long elapsedMs(long t0) {
@@ -231,6 +310,9 @@ public final class Densify {
         options.addOption(Option.builder("seed").hasArg().desc("sampling and chunk-window seed (default 0)").build());
         options.addOption(Option.builder("gain").desc("also run the bursts that measure each match's gain").build());
         options.addOption(Option.builder("maxgates").hasArg().desc("skip states with more gates than this (default no limit)").build());
+        options.addOption(Option.builder("rollouts").hasArg().desc("seeds per rollout arm; enables rollouts (default off)").build());
+        options.addOption(Option.builder("horizon").hasArg().desc("SA iterations per rollout (default 10)").build());
+        options.addOption(Option.builder("shard").hasArg().desc("i/n: label only states whose hash falls in shard i of n").build());
         CommandLine cmd;
         try {
             cmd = new DefaultParser().parse(options, args);
@@ -246,6 +328,11 @@ public final class Densify {
         long seed = Long.parseLong(cmd.getOptionValue("seed", "0"));
         boolean gain = cmd.hasOption("gain");
         int maxGates = Integer.parseInt(cmd.getOptionValue("maxgates", String.valueOf(Integer.MAX_VALUE)));
+        int rolloutSeeds = Integer.parseInt(cmd.getOptionValue("rollouts", "0"));
+        int horizon = Integer.parseInt(cmd.getOptionValue("horizon", "10"));
+        String[] shard = cmd.getOptionValue("shard", "0/1").split("/");
+        int shardIndex = Integer.parseInt(shard[0]);
+        int shardCount = Integer.parseInt(shard[1]);
 
         JsonObject run = JsonParser.parseString(Files.readString(runDir.resolve("run.json"))).getAsJsonObject();
         String gateset = run.get("gateset").getAsString();
@@ -259,19 +346,30 @@ public final class Densify {
         List<MatrixConstrainedRule> matrices = optimizer.filterValidMatrixRules(Optimizer.readMatrixRules(cmd.getOptionValue("sr")));
         checkRuleKeys(loggedKeys, matrices);
         EggGen egraph = Optimizer.newBurstEgraph(Optimizer.readLines("rules_" + gateset + ".txt"));
-        List<String> rewrites = Optimizer.concreteRewrites(Optimizer.readLines(cmd.getOptionValue("r")), gateset);
+        List<String> concrete = Optimizer.readLines(cmd.getOptionValue("r"));
+        List<String> rewrites = Optimizer.concreteRewrites(concrete, gateset);
+        RolloutSetup rollout = null;
+        if (rolloutSeeds > 0) {
+            if (!Set.of("nam", "ibmnew").contains(gateset) || !Optimizer.LONGRULE_REVERSE) {
+                throw new IllegalStateException("rollouts replay optimize.sh's nam and ibmnew setup; run with -Dlongrule.reverse=true");
+            }
+            rollout = new RolloutSetup(concrete, reversedLongRules(concrete), Optimizer.readMatrixRules(cmd.getOptionValue("sr")),
+                    Optimizer.readLines("rules_" + gateset + ".txt"), gateset, minSymb, maxSymb, horizon, rolloutSeeds);
+        }
 
-        Map<Integer, Integer> depths = depthAfterStep(readJsonl(runDir.resolve("bursts.jsonl"), LoggedBurst.class),
+        Map<Integer, DepthState> depths = depthAfterStep(readJsonl(runDir.resolve("bursts.jsonl"), LoggedBurst.class),
                 Integer.getInteger("egraph.depth.ceiling", 13));
         List<LoggedState> states = readJsonl(runDir.resolve("states.jsonl"), LoggedState.class);
         int logged = states.size();
-        states.removeIf(s -> gateCount(s.qasm()) > maxGates);
+        states.removeIf(s -> gateCount(s.qasm()) > maxGates || shardOf(s.stateHash(), shardCount) != shardIndex);
         List<LoggedState> todo = pick(states, labeledHashes(out), maxStates, seed);
         System.out.println("densify " + runDir + ": " + todo.size() + " states to label, " + matrices.size() + " rules, "
                 + (logged - states.size()) + " of " + logged + " logged states over " + maxGates + " gates, "
-                + (gain ? "with" : "without") + " gain bursts");
+                + (gain ? "with" : "without") + " gain bursts, "
+                + (rollout == null ? "no rollouts" : rolloutSeeds + " rollouts of " + horizon + " iterations per arm")
+                + ", shard " + shardIndex + "/" + shardCount);
 
-        Densify densify = new Densify(optimizer, egraph, rewrites, matrices, minSymb, maxSymb);
+        Densify densify = new Densify(optimizer, egraph, rewrites, matrices, minSymb, maxSymb, rollout);
         Files.createDirectories(out.toAbsolutePath().getParent());
         long start = System.nanoTime();
         try (Writer w = Files.newBufferedWriter(out, StandardCharsets.UTF_8, StandardOpenOption.CREATE, StandardOpenOption.APPEND)) {
@@ -281,12 +379,11 @@ public final class Densify {
                     break;
                 }
                 long t0 = System.nanoTime();
-                Integer depth = null;
-                if (gain) {
-                    depth = depths.get(s.step());
-                    if (depth == null) throw new IllegalStateException("no burst logged at step " + s.step());
+                DepthState depth = depths.get(s.step());
+                if (depth == null && (gain || rollout != null)) {
+                    throw new IllegalStateException("no burst logged at step " + s.step());
                 }
-                Label label = densify.label(s, depth, seed);
+                Label label = densify.label(s, gain ? depth.depth() : null, depth, seed);
                 w.write(GSON.toJson(label));
                 w.write('\n');
                 w.flush();
