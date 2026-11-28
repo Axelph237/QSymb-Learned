@@ -146,6 +146,20 @@ public class DensifyTest {
     }
 
     @Test
+    void seedShardsPartitionTheSeeds() {
+        List<Long> seeds = Densify.rolloutSeeds(0, "ab".repeat(32), 16);
+        List<Long> joined = new ArrayList<>();
+        for (int i = 0; i < 4; i++) {
+            List<Long> part = Densify.seedShard(seeds, i, 4);
+            assertEquals(4, part.size());
+            joined.addAll(part);
+        }
+        assertEquals(Set.copyOf(seeds), Set.copyOf(joined));
+        assertEquals(16, joined.size());
+        assertEquals(seeds, Densify.seedShard(seeds, 0, 1));
+    }
+
+    @Test
     void rolloutsAppearOnlyWithTheLabelsRollouts() {
         Densify.RolloutLabel arm = new Densify.RolloutLabel(List.of(List.of(5, 4)), 10);
         Densify.Rollouts rollouts = new Densify.Rollouts(2, List.of(7L), false, arm);
