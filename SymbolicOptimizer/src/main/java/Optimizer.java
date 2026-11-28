@@ -2642,12 +2642,6 @@ public class Optimizer {
         int steps = 0;
         while(!q.isEmpty()) {
             logger.debug("Current Depth: {}", k);
-            if (control.reseedEachStep()) {
-                long s = SAControl.stepSeed(control.seed(), k);
-                random.setSeed(s);
-                symbRandom.setSeed(s + 1);
-                chunkRandom.setSeed(s + 2);
-            }
             egraph.push();
             egraph.clearRules();
             if(circuitComparator.compare(q.peek(), bestOptimized) <= 0) {

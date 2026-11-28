@@ -33,7 +33,7 @@ import com.google.gson.annotations.SerializedName;
 // next, once on the rewritten circuit and once on the state itself; the gain of a rule is the difference between
 // those two burst results. With -rollouts, it instead continues the optimizer itself for -horizon iterations from the
 // state, once per seed with no symbolic move and once per seed after each accepted match, recording the best cost
-// after every iteration; with -reseed those rollouts reseed every iteration (SAControl.rollout). With -tree, it
+// after every iteration. With -tree, it
 // instead builds a deterministic two-move lookahead with no long rules, no ILP and one fixed chunk window: the burst
 // after each accepted match, then every accepted match on that burst's output followed by one more burst.
 public final class Densify {
@@ -57,7 +57,7 @@ public final class Densify {
     // costs.get(i).get(h) is the best cost after iteration h + 1 of the rollout with seed i.
     record RolloutLabel(List<List<Integer>> costs, long wallMs) {}
 
-    record Rollouts(int horizon, List<Long> seeds, boolean reseed, RolloutLabel base) {}
+    record Rollouts(int horizon, List<Long> seeds, RolloutLabel base) {}
 
     // The second move of a -tree lookahead: rule ruleId matched the first burst's output, and the burst after it left
     // cost. hash names that burst's output; cached marks a burst whose input already appeared in this state's tree,
@@ -222,7 +222,7 @@ public final class Densify {
     // proposals, and the reversed concrete rules as long rules.
     record RolloutSetup(List<String> rules, List<String> longRules, List<MatrixConstrainedRule> symbRules,
                         List<String> commutative, String gateset, int minSymb, int maxSymb, int horizon, int seeds,
-                        boolean reseed, int seedShard, int seedShards) {}
+                        int seedShard, int seedShards) {}
     private final EggGen egraph;
     private final List<String> rewrites;
     private final Optimizer optimizer;
@@ -254,7 +254,7 @@ public final class Densify {
                 rollout.rules(), rollout.longRules(), rollout.symbRules(), new ArrayList<>(), 1, 1,
                 rollout.minSymb(), rollout.maxSymb(), Integer.MAX_VALUE, true, rollout.commutative(), true,
                 rollout.gateset(), new UniformProposer(), TrajectoryLog.Opener.DISABLED,
-                SAControl.rollout(seed, rollout.reseed(), loggedStep, depth.depth(), depth.frozen(), firstSymbolic,
+                SAControl.rollout(seed, loggedStep, depth.depth(), depth.frozen(), firstSymbolic,
                         rollout.horizon(), costs::add));
         if (costs.size() != rollout.horizon()) {
             throw new IllegalStateException("rollout ran " + costs.size() + " of " + rollout.horizon() + " iterations");
@@ -379,7 +379,7 @@ public final class Densify {
         BurstLabel base = gainDepth == null ? null : burst(circuit, gainDepth, cs);
         List<Long> seeds = rollout == null ? null
                 : seedShard(rolloutSeeds(seed, state.stateHash(), rollout.seeds()), rollout.seedShard(), rollout.seedShards());
-        Rollouts rollouts = rollout == null ? null : new Rollouts(rollout.horizon(), seeds, rollout.reseed(),
+        Rollouts rollouts = rollout == null ? null : new Rollouts(rollout.horizon(), seeds,
                 rollouts(circuit, null, state.step(), depth, seeds));
         Lookahead lookahead = tree ? new Lookahead(depth.depth(), nextDepth(depth, depthCeiling), cs) : null;
         Tree treeLabel = lookahead == null ? null
@@ -453,7 +453,6 @@ public final class Densify {
         options.addOption(Option.builder("rollouts").hasArg().desc("seeds per rollout arm; enables rollouts (default off)").build());
         options.addOption(Option.builder("horizon").hasArg().desc("SA iterations per rollout (default 10)").build());
         options.addOption(Option.builder("seedshard").hasArg().desc("i/n: run only seed shard i of n of each rollout arm").build());
-        options.addOption(Option.builder("reseed").desc("rollouts reseed the optimizer every iteration").build());
         options.addOption(Option.builder("tree").desc("label with the deterministic two-move lookahead").build());
         options.addOption(Option.builder("shard").hasArg().desc("i/n: label only states whose hash falls in shard i of n").build());
         CommandLine cmd;
@@ -473,13 +472,12 @@ public final class Densify {
         int maxGates = Integer.parseInt(cmd.getOptionValue("maxgates", String.valueOf(Integer.MAX_VALUE)));
         int rolloutSeeds = Integer.parseInt(cmd.getOptionValue("rollouts", "0"));
         int horizon = Integer.parseInt(cmd.getOptionValue("horizon", "10"));
-        boolean reseed = cmd.hasOption("reseed");
         boolean tree = cmd.hasOption("tree");
         String[] seedShard = cmd.getOptionValue("seedshard", "0/1").split("/");
         int seedShardIndex = Integer.parseInt(seedShard[0]);
         int seedShardCount = Integer.parseInt(seedShard[1]);
-        if ((reseed || seedShardCount > 1) && rolloutSeeds == 0) {
-            System.err.println("-reseed and -seedshard apply to rollouts; pass -rollouts too");
+        if (seedShardCount > 1 && rolloutSeeds == 0) {
+            System.err.println("-seedshard applies to rollouts; pass -rollouts too");
             System.exit(2);
         }
         if (seedShardIndex < 0 || seedShardIndex >= seedShardCount || seedShardCount > rolloutSeeds && rolloutSeeds > 0) {
@@ -510,7 +508,7 @@ public final class Densify {
                 throw new IllegalStateException("rollouts replay optimize.sh's nam and ibmnew setup; run with -Dlongrule.reverse=true");
             }
             rollout = new RolloutSetup(concrete, reversedLongRules(concrete), Optimizer.readMatrixRules(cmd.getOptionValue("sr")),
-                    Optimizer.readLines("rules_" + gateset + ".txt"), gateset, minSymb, maxSymb, horizon, rolloutSeeds, reseed,
+                    Optimizer.readLines("rules_" + gateset + ".txt"), gateset, minSymb, maxSymb, horizon, rolloutSeeds,
                     seedShardIndex, seedShardCount);
         }
 
@@ -524,7 +522,6 @@ public final class Densify {
                 + (logged - states.size()) + " of " + logged + " logged states over " + maxGates + " gates, "
                 + (gain ? "with" : "without") + " gain bursts, "
                 + (rollout == null ? "no rollouts" : rolloutSeeds + " rollouts of " + horizon + " iterations per arm"
-                        + (reseed ? ", reseeded every iteration" : "")
                         + (seedShardCount > 1 ? ", seed shard " + seedShardIndex + "/" + seedShardCount : ""))
                 + (tree ? ", two-move lookahead tree" : "")
                 + ", shard " + shardIndex + "/" + shardCount);

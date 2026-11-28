@@ -162,7 +162,7 @@ public class DensifyTest {
     @Test
     void rolloutsAppearOnlyWithTheLabelsRollouts() {
         Densify.RolloutLabel arm = new Densify.RolloutLabel(List.of(List.of(5, 4)), 10);
-        Densify.Rollouts rollouts = new Densify.Rollouts(2, List.of(7L), false, arm);
+        Densify.Rollouts rollouts = new Densify.Rollouts(2, List.of(7L), arm);
         List<Densify.RuleLabel> rules = List.of(new Densify.RuleLabel(0, Densify.MatchOutcome.MATCHED, 5, 4, null, arm, null));
         new Densify.Label("h", 1, null, null, null, rollouts, null, rules);
         assertThrows(IllegalArgumentException.class, () -> new Densify.Label("h", 1, null, null, null, null, null, rules));
@@ -175,15 +175,6 @@ public class DensifyTest {
         assertEquals(5, Densify.nextDepth(new Densify.DepthState(4, false), 13));
         assertEquals(13, Densify.nextDepth(new Densify.DepthState(13, false), 13));
         assertEquals(4, Densify.nextDepth(new Densify.DepthState(4, true), 13));
-    }
-
-    @Test
-    void stepSeedsDifferAcrossStepsAndRolloutSeeds() {
-        Set<Long> seen = new java.util.HashSet<>();
-        for (long seed : Densify.rolloutSeeds(0, "ab".repeat(32), 16)) {
-            for (int step = 0; step < 1000; step++) seen.add(SAControl.stepSeed(seed, step));
-        }
-        assertEquals(16 * 1000, seen.size());
     }
 
     @Test
@@ -246,18 +237,17 @@ public class DensifyTest {
 
         Densify.RolloutLabel arm = new Densify.RolloutLabel(List.of(List.of(9, 8), List.of(9, 9)), 2000);
         Densify.Label withRollouts = new Densify.Label("ef".repeat(32), 5, null, null, null,
-                new Densify.Rollouts(2, List.of(11L, 12L), false, arm), null, List.of(
+                new Densify.Rollouts(2, List.of(11L, 12L), arm), null, List.of(
                 new Densify.RuleLabel(0, Densify.MatchOutcome.MATCHED, 30, 9, null, arm, null),
                 new Densify.RuleLabel(1, Densify.MatchOutcome.MATCHED, 30, 12, null, null, null),
                 new Densify.RuleLabel(2, Densify.MatchOutcome.NO_MATCH, 12, null, null, null, null)));
         JsonObject r = JsonParser.parseString(Densify.GSON.toJson(withRollouts)).getAsJsonObject();
         assertEquals(Set.of("state_hash", "step", "rollouts", "rules"), r.keySet());
-        assertEquals(Set.of("horizon", "seeds", "reseed", "base"), r.getAsJsonObject("rollouts").keySet());
+        assertEquals(Set.of("horizon", "seeds", "base"), r.getAsJsonObject("rollouts").keySet());
         assertEquals(Set.of("costs", "wall_ms"), r.getAsJsonObject("rollouts").getAsJsonObject("base").keySet());
         assertEquals(Set.of("rule_id", "outcome", "wall_ms", "cost_after", "rollout"),
                 r.getAsJsonArray("rules").get(0).getAsJsonObject().keySet());
 
-        assertFalse(r.getAsJsonObject("rollouts").get("reseed").getAsBoolean());
 
         Densify.TreeLeaf leaf = new Densify.TreeLeaf(4, 9, 7, false, 300, "0123456789abcdef", false);
         Densify.TreeNode node = new Densify.TreeNode(9, false, 400, "fedcba9876543210", false, 50L, List.of(leaf));

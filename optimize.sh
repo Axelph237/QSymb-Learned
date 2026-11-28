@@ -18,7 +18,9 @@
 #     ...
 #
 # Per-gateset rule file selection matches the kick_start artifacts. Long rules
-# (-lr) are intentionally NOT passed for any gateset here.
+# (-lr): for nam and ibmnew, the -r file with each rule's sides swapped (built
+# below) plus -Dlongrule.reverse=true; ion uses rules_q3_s3_ion.txt; rigetti
+# passes none.
 #   ibmnew : -r rules_ibmnew_q3_5.txt   -sr anchored_ibmnew_q3.txt
 #   nam    : -r rules_nam_q3_5.txt      -sr anchored_nam_q3.txt
 #   ion    : -r rules_ion_q3_3.txt      -sr anchored_ion_q3_only.txt
