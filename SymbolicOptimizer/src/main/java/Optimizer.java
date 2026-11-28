@@ -3174,7 +3174,8 @@ public class Optimizer {
         approxO.setRequired(false);
         options.addOption(approxO);
 
-        options.addOption(new Option("policy", "policy", true, "symbolic rule proposer (SA mode only): uniform"));
+        options.addOption(new Option("policy", "policy", true, "symbolic rule proposer (SA mode only): uniform or ranked"));
+        options.addOption(new Option("ranking", "ranking", true, "ranking JSON for -policy ranked: rule_keys best first, epsilon"));
         options.addOption(new Option("seed", "seed", true, "base seed for the SA random streams (SA mode only, default 30)"));
         options.addOption(Option.builder().longOpt("log-dir").hasArg()
                 .desc("write trajectory logs (schemas/README.md) to this directory (SA mode only)").build());
@@ -3193,9 +3194,13 @@ public class Optimizer {
         }
 
         String policyName = cmd.getOptionValue("policy", "uniform");
-        java.util.function.Supplier<RuleProposer> proposerFactory = RuleProposer.BY_NAME.get(policyName);
-        if (proposerFactory == null) {
-            System.err.println("Unknown -policy '" + policyName + "'. Supported: " + RuleProposer.BY_NAME.keySet());
+        if (!java.util.Set.of("uniform", "ranked").contains(policyName)) {
+            System.err.println("Unknown -policy '" + policyName + "'. Supported: uniform, ranked");
+            System.exit(1);
+            return;
+        }
+        if ("ranked".equals(policyName) != cmd.hasOption("ranking")) {
+            System.err.println("-ranking is required with -policy ranked and only allowed with it");
             System.exit(1);
             return;
         }
@@ -3315,8 +3320,11 @@ public class Optimizer {
                             Params.OPTIMIZATION_OBJECTIVE.name(), policyName, timeoutint, Params.TEMPERATURE,
                             minSymb, maxSymb, Params.SA_SEED, java.time.Instant.now().toString()),
                     TrajectoryLog.singleQRegisterSize(circuitString));
+            RuleProposer proposer = "ranked".equals(policyName)
+                    ? RankedProposer.load(Paths.get(cmd.getOptionValue("ranking")), optimizer.filterValidMatrixRules(symbRules))
+                    : new UniformProposer();
             optimizer.optimize_SA(new EggGen.ConstrainedCircuit(circuit, new EggGen.Permutation(new ArrayList<>())), rules, longrules, symbRules, symbRulesMonomials, 1, 1, minSymb, maxSymb, timeoutint, useSymb, commutative, useIlp, g,
-                    proposerFactory.get(), trajectory, SAControl.normal());
+                    proposer, trajectory, SAControl.normal());
         } else if(modeStr.equals("BEAMN")) {
             int minSymb = cmd.getOptionValue("minSymbSize") != null ? Integer.valueOf(cmd.getOptionValue("minSymbSize")) : 10;
             int maxSymb = cmd.getOptionValue("maxSymbSize") != null ? Integer.valueOf(cmd.getOptionValue("maxSymbSize")) : 20;

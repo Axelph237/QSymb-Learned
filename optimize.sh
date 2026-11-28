@@ -77,7 +77,8 @@ fi
 
 cd /root
 # QSYMB_JAR, QSYMB_BENCH_ROOT, QSYMB_LOG_DIR, and QSYMB_SEED let the learned-policy project run
-# its own build on its own copy of the benchmarks with trajectory logging on.
+# its own build on its own copy of the benchmarks with trajectory logging on. QSYMB_POLICY
+# (uniform or ranked) and QSYMB_RANKING (the ranking JSON for ranked) choose the symbolic rule order.
 JAR="${QSYMB_JAR:-/root/SymbolicOptimizer-1.0-SNAPSHOT-jar-with-dependencies.jar}"
 if [ ! -f "$JAR" ]; then
   echo "FATAL: jar not found at $JAR -- run bash build_qsymb.sh first" >&2
@@ -167,7 +168,13 @@ launch_bench() {
     -minsymb "$MINSYMB" -maxsymb "$MAXSYMB"
     -q -o "$out_dir")
   if [ -n "${QSYMB_LOG_DIR:-}" ]; then
-    cmd+=(-policy uniform -log-dir "$QSYMB_LOG_DIR/${b}")
+    cmd+=(-log-dir "$QSYMB_LOG_DIR/${b}")
+  fi
+  if [ -n "${QSYMB_LOG_DIR:-}" ] || [ -n "${QSYMB_POLICY:-}" ]; then
+    cmd+=(-policy "${QSYMB_POLICY:-uniform}")
+  fi
+  if [ -n "${QSYMB_RANKING:-}" ]; then
+    cmd+=(-ranking "$QSYMB_RANKING")
   fi
   if [ -n "${QSYMB_SEED:-}" ]; then
     cmd+=(-seed "$QSYMB_SEED")

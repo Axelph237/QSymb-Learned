@@ -37,13 +37,18 @@ final class FileTrajectoryLog implements TrajectoryLog {
         this.attempts = new Jsonl(dir.resolve("attempts.jsonl"));
     }
 
+    // A matrix rule's key in rules.json: sha256 of its LHS and RHS.
+    static String ruleKey(MatrixConstrainedRule r) {
+        return sha256(r.getLHS() + "\n" + r.getRHS());
+    }
+
     private static Rules rules(String gateset, List<MononialRule> monomials, List<MatrixConstrainedRule> matrices) {
         if (!monomials.isEmpty()) {
             throw new IllegalArgumentException("rules.json export of monomial rules is not implemented; optimize_SA clears them");
         }
         List<RuleEntry> rules = new ArrayList<>();
         for (MatrixConstrainedRule r : matrices) {
-            rules.add(new RuleEntry(rules.size(), sha256(r.getLHS() + "\n" + r.getRHS()), "matrix",
+            rules.add(new RuleEntry(rules.size(), ruleKey(r), "matrix",
                     matrixSide(r.getLHS()), matrixSide(r.getRHS()), r.getLHS(), r.getRHS()));
         }
         return new Rules(gateset, rules);

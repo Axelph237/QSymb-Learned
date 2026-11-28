@@ -172,7 +172,7 @@ public final class Densify {
 
     static void checkRuleKeys(List<String> loggedKeys, List<MatrixConstrainedRule> rules) {
         List<String> keys = new ArrayList<>();
-        for (MatrixConstrainedRule r : rules) keys.add(FileTrajectoryLog.sha256(r.getLHS() + "\n" + r.getRHS()));
+        for (MatrixConstrainedRule r : rules) keys.add(FileTrajectoryLog.ruleKey(r));
         if (!keys.equals(loggedKeys)) {
             throw new IllegalStateException("rule files do not reproduce the run's rules.json (" + keys.size()
                     + " rules loaded, " + loggedKeys.size() + " logged); pass the -r and -sr files the run used");
