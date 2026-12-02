@@ -1,3 +1,4 @@
+//AI_CLAUDE: Claude Code wrote this file. The project's DECISIONS.md records which design choices were mine.
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;

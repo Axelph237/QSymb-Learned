@@ -1,3 +1,4 @@
+//AI_CLAUDE: Claude Code wrote this file. The project's DECISIONS.md records which design choices were mine.
 import java.util.function.IntConsumer;
 
 // How optimize_SA starts and stops. normal() is an ordinary run; rollout() continues a logged run from one of its

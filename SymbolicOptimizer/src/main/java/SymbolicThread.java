@@ -1,3 +1,4 @@
+//AI_CLAUDE: Claude Code made this fork's changes to this file (git diff da9b5555 HEAD). The project's DECISIONS.md records which design choices were mine.
 import java.util.List;
 
 import java.util.ArrayList;

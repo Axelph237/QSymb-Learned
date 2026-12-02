@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+#AI_CLAUDE: Claude Code made this fork's changes to this file (git diff da9b5555 HEAD). The project's DECISIONS.md records which design choices were mine.
 # optimize.sh -- run the SymbolicOptimizer on a list of benchmarks with the
 # quiet-mode flags, one output directory per benchmark.
 #

@@ -1,3 +1,4 @@
+//AI_CLAUDE: Claude Code wrote this file. The project's DECISIONS.md records which design choices were mine.
 import com.google.gson.annotations.SerializedName;
 
 public enum AttemptOutcome {

@@ -1,3 +1,4 @@
+//AI_CLAUDE: Claude Code wrote this file. The project's DECISIONS.md records which design choices were mine.
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
